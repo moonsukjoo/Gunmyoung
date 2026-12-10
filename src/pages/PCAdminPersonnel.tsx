@@ -3,6 +3,8 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { collection, query, getDocs, orderBy, doc, updateDoc, deleteDoc, addDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { UserProfile } from '../types';
+import { formatShortDeviceId } from '../services/deviceService';
+import { invalidateUsersCache } from '../services/firestoreCacheService';
 import PCAdminLayout from '../components/PCAdminLayout';
 import { 
   Search, 
@@ -19,7 +21,9 @@ import {
   ShieldCheck,
   UserCheck,
   MoreVertical,
-  Lock
+  Lock,
+  Smartphone,
+  RotateCcw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { toast } from 'sonner';
@@ -477,7 +481,23 @@ const PCAdminPersonnel: React.FC = () => {
                             </div>
                           </td>
                           <td className="px-6 py-5 text-center">
-                             {getStatusBadge(user)}
+                             <div className="flex flex-col items-center gap-1.5">
+                               {getStatusBadge(user)}
+                               <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                                 user.deviceLockExempt
+                                   ? 'bg-blue-500/10 text-blue-500 border-blue-500/20'
+                                   : user.registeredDeviceId
+                                     ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
+                                     : 'bg-muted text-muted-foreground border-border'
+                               }`}>
+                                 <Smartphone className="w-2.5 h-2.5" />
+                                 {user.deviceLockExempt
+                                   ? '다중 기기 허용'
+                                   : user.registeredDeviceId
+                                     ? `${user.registeredDeviceName || '등록됨'} (#${formatShortDeviceId(user.registeredDeviceId)})`
+                                     : '기기 미등록'}
+                               </span>
+                             </div>
                           </td>
                         </>
                       )}
@@ -748,6 +768,85 @@ const PCAdminPersonnel: React.FC = () => {
                   </div>
                 </div>
 
+                {/* 2-B. 로그인 전용 기기 보안 관리 */}
+                {editingUser.uid && (
+                  <div className="space-y-3 pt-4 border-t border-border">
+                    <h4 className="text-xs font-black uppercase text-primary tracking-widest flex items-center gap-1.5">
+                      <Smartphone className="w-3.5 h-3.5" /> 2-B. 로그인 전용 기기 보안 관리
+                    </h4>
+                    <div className="p-4 rounded-2xl bg-muted/40 border border-border space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <p className="text-sm font-black text-foreground">
+                            {editingUser.registeredDeviceName || '등록된 전용 기기 없음'}
+                          </p>
+                          <p className="text-xs font-bold text-muted-foreground">
+                            {editingUser.registeredDeviceId
+                              ? `식별코드 #${formatShortDeviceId(editingUser.registeredDeviceId)} · 등록일 ${editingUser.deviceRegisteredAt ? editingUser.deviceRegisteredAt.slice(0, 10) : '-'}`
+                              : '최초 로그인 시 본인의 기기로 자동 등록됩니다.'}
+                          </p>
+                          {editingUser.lastLoginDeviceName && (
+                            <p className="text-[11px] font-medium text-muted-foreground">
+                              최근 접속: {editingUser.lastLoginDeviceName} {editingUser.lastLoginAt ? `(${editingUser.lastLoginAt.slice(0, 16).replace('T', ' ')})` : ''}
+                            </p>
+                          )}
+                        </div>
+                        {editingUser.registeredDeviceId && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await updateDoc(doc(db, 'users', editingUser.uid), {
+                                  registeredDeviceId: null,
+                                  registeredDeviceName: null,
+                                  registeredDevicePlatform: null,
+                                  deviceRegisteredAt: null,
+                                  updatedAt: new Date().toISOString(),
+                                });
+                                invalidateUsersCache();
+                                const cleared = {
+                                  ...editingUser,
+                                  registeredDeviceId: null,
+                                  registeredDeviceName: null,
+                                  registeredDevicePlatform: null,
+                                  deviceRegisteredAt: null,
+                                };
+                                setEditingUser(cleared);
+                                setUsers(prev => prev.map(u => (u.uid === editingUser.uid ? cleared : u)));
+                                toast.success(`${editingUser.displayName} 님의 등록 기기가 초기화되었습니다.`);
+                              } catch (err) {
+                                console.error(err);
+                                toast.error('기기 초기화 중 오류가 발생했습니다.');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 border border-rose-500/20 text-xs font-black transition-all"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            기기 초기화 (재등록 허용)
+                          </button>
+                        )}
+                      </div>
+
+                      <label className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition-all ${
+                        editingUser.deviceLockExempt
+                          ? 'bg-blue-500/10 border-blue-500/30 text-foreground'
+                          : 'bg-background/50 border-border text-muted-foreground'
+                      }`}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(editingUser.deviceLockExempt)}
+                          onChange={(e) => setEditingUser({ ...editingUser, deviceLockExempt: e.target.checked })}
+                          className="rounded border-border text-blue-600 focus:ring-blue-500 w-4 h-4"
+                        />
+                        <div className="space-y-0.5">
+                          <span className="text-xs font-black text-foreground block">다중 기기 허용 (기기 잠금 예외)</span>
+                          <span className="text-[11px] font-bold text-muted-foreground block">체크 시 PC와 모바일 등 여러 기기에서 제한 없이 로그인할 수 있습니다.</span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                )}
+
                 {/* 3. 시스템 승인 / 상세 권한 설정 */}
                 <div className="space-y-4 pt-4 border-t border-border">
                   <h4 className="text-xs font-black uppercase text-primary tracking-widest">3. 세부 모듈 제어 권한 (Permissions List)</h4>
@@ -832,7 +931,10 @@ const PCAdminPersonnel: React.FC = () => {
                           departmentName: editingUser.departmentName || '',
                           jobRole: editingUser.jobRole || '',
                           workplace: editingUser.workplace || '',
+                          deviceLockExempt: Boolean(editingUser.deviceLockExempt),
+                          updatedAt: new Date().toISOString(),
                         });
+                        invalidateUsersCache();
                         toast.success(`${editingUser.displayName} 님의 정보와 권한이 안전하게 관리자 업데이트되었습니다.`);
                       } else {
                         // Register new user manual register flow
@@ -852,6 +954,7 @@ const PCAdminPersonnel: React.FC = () => {
                           departmentName: editingUser.departmentName || '',
                           jobRole: editingUser.jobRole || '',
                           workplace: editingUser.workplace || '',
+                          deviceLockExempt: Boolean(editingUser.deviceLockExempt),
                           kudosCount: 0,
                           points: 0,
                           createdAt: new Date().toISOString(),
@@ -859,6 +962,7 @@ const PCAdminPersonnel: React.FC = () => {
                         });
                         // Set the auto-generated ID back into the uid field
                         await updateDoc(doc(db, 'users', userRef.id), { uid: userRef.id });
+                        invalidateUsersCache();
                         toast.success(`신규 사원 ${editingUser.displayName} 님이 성공적으로 등록되었습니다.`);
                       }
 

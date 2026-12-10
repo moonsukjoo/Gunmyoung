@@ -167,12 +167,26 @@ service cloud.firestore {
             request.resource.data.position == '사원' 
           ) ||
           // 2. Safe fields update (always allowed for self)
-          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'photoURL', 'position', 'birthDate', 'jobRole', 'lastLogin', 'fcmToken', 'elderlyMode', 'points', 'safetyScore', 'healthScore'])) ||
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'phoneNumber', 'photoURL', 'position', 'birthDate', 'jobRole', 'lastLogin', 'lastLoginDeviceId', 'lastLoginDeviceName', 'lastLoginAt', 'fcmToken', 'elderlyMode', 'points', 'safetyScore', 'healthScore', 'updatedAt'])) ||
+          // 2b. First-time-only device registration (cannot overwrite once bound)
+          (
+            (resource.data.get('registeredDeviceId', null) == null || resource.data.get('registeredDeviceId', '') == '') &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['registeredDeviceId', 'registeredDeviceName', 'registeredDevicePlatform', 'deviceRegisteredAt', 'lastLoginDeviceId', 'lastLoginDeviceName', 'lastLoginAt', 'updatedAt']) &&
+            request.resource.data.get('registeredDeviceId', '') != ''
+          ) ||
           // 3. Sensor/Feature specific updates
           (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentAltitude', 'altitudeUpdatedAt', 'basePressure', 'ghostGuardEnabled', 'lastMovementAt', 'isImmobile'])) ||
           (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['kudosCount', 'monthlyKudosCount', 'kudosMonth'])) ||
-          // 4. General update for NON-restricted users
-          (!isExcludedRole() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'permissions', 'employeeId', 'isActive']))
+          // 4. General update for NON-restricted users (cannot modify privilege fields, exempt flag, or change an already bound device)
+          (
+            !isExcludedRole() &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'permissions', 'employeeId', 'isActive', 'deviceLockExempt']) &&
+            (
+              resource.data.get('registeredDeviceId', null) == null ||
+              resource.data.get('registeredDeviceId', '') == '' ||
+              !request.resource.data.diff(resource.data).affectedKeys().hasAny(['registeredDeviceId', 'registeredDeviceName', 'registeredDevicePlatform', 'deviceRegisteredAt'])
+            )
+          )
         ))
       );
       allow delete: if (isHRManager() && !isExcludedRole()) || (

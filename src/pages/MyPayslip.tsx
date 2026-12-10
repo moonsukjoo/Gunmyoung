@@ -104,6 +104,7 @@ const MyPayslip: React.FC = () => {
     let employmentInsurance = 0;
     let mealDeduction = 0;
     let laundryDeduction = 0;
+    let banhoebiDeduction = 0;
     let totalDeductions = 0;
     let netPay = 0;
 
@@ -118,14 +119,15 @@ const MyPayslip: React.FC = () => {
       employmentInsurance += p.employmentInsurance || 0;
       const customDedSum = (p.customDeductions || []).reduce((acc, c) => acc + (c.amount || 0), 0);
       mealDeduction += p.mealDeduction || 0;
-      laundryDeduction += (p.laundryDeduction || 0) + customDedSum;
+      laundryDeduction += p.laundryDeduction || 0;
+      banhoebiDeduction += (p.banhoebiDeduction || 0) + customDedSum;
       totalDeductions += p.totalDeductions || 0;
       netPay += p.netPay || 0;
     });
 
     const totalTaxes = incomeTax + localIncomeTax;
     const socialInsurances = nationalPension + healthInsurance + employmentInsurance;
-    const otherDeductions = mealDeduction + laundryDeduction;
+    const otherDeductions = mealDeduction + laundryDeduction + banhoebiDeduction;
 
     return {
       count: yearPayslips.length,
@@ -436,11 +438,11 @@ const MyPayslip: React.FC = () => {
           
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 text-xs">
             <div className="p-2.5 rounded-xl bg-card border border-border/60">
-              <span className="text-[10px] font-bold text-rose-400 block mb-0.5">국세(소득세)</span>
+              <span className="text-[10px] font-bold text-rose-400 block mb-0.5">소득세</span>
               <span className="font-mono font-bold text-foreground">{formatNumber(yearTotals.incomeTax)}원</span>
             </div>
             <div className="p-2.5 rounded-xl bg-card border border-border/60">
-              <span className="text-[10px] font-bold text-rose-400 block mb-0.5">지방세(주민세)</span>
+              <span className="text-[10px] font-bold text-rose-400 block mb-0.5">지방소득세</span>
               <span className="font-mono font-bold text-foreground">{formatNumber(yearTotals.localIncomeTax)}원</span>
             </div>
             <div className="p-2.5 rounded-xl bg-card border border-border/60">
@@ -456,7 +458,7 @@ const MyPayslip: React.FC = () => {
               <span className="font-mono font-bold text-foreground">{formatNumber(yearTotals.employmentInsurance)}원</span>
             </div>
             <div className="p-2.5 rounded-xl bg-card border border-border/60">
-              <span className="text-[10px] font-bold text-muted-foreground block mb-0.5">기타(식대/세탁)</span>
+              <span className="text-[10px] font-bold text-muted-foreground block mb-0.5">식대·세탁·반회비 등</span>
               <span className="font-mono font-bold text-foreground">{formatNumber(yearTotals.otherDeductions)}원</span>
             </div>
           </div>

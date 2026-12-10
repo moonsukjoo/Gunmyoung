@@ -4,6 +4,7 @@ import { collection, onSnapshot, updateDoc, doc, addDoc, deleteDoc, query, order
 import { invalidateDepartmentsCache, invalidateJobRolesCache, invalidateUsersCache } from '@/services/firestoreCacheService';
 import { UserProfile, Role, Department, PraiseCoupon, JobRole, UserStatus } from '@/types';
 import { useAuth } from '@/components/AuthProvider';
+import { formatShortDeviceId } from '@/services/deviceService';
 import { 
   Table, 
   TableBody, 
@@ -47,7 +48,9 @@ import {
   ArrowRight,
   Download,
   RefreshCw,
-  FileText
+  FileText,
+  Smartphone,
+  ShieldCheck
 } from 'lucide-react';
 import { 
   Dialog,
@@ -665,12 +668,47 @@ export const EmployeeManagement: React.FC = () => {
   const handleEditUserSave = async () => {
     if (!editingUser) return;
     try {
-      await updateDoc(doc(db, 'users', editingUser.uid), { ...editingUser });
+      await updateDoc(doc(db, 'users', editingUser.uid), {
+        ...editingUser,
+        deviceLockExempt: Boolean(editingUser.deviceLockExempt),
+        updatedAt: new Date().toISOString(),
+      });
+      invalidateUsersCache();
       setIsEditUserOpen(false);
       setEditingUser(null);
       toast.success('직원 정보가 수정되었습니다.');
     } catch (error) {
       toast.error('수정 중 오류가 발생했습니다.');
+    }
+  };
+
+  const handleResetUserDevice = async (uid: string, displayName?: string) => {
+    try {
+      await updateDoc(doc(db, 'users', uid), {
+        registeredDeviceId: null,
+        registeredDeviceName: null,
+        registeredDevicePlatform: null,
+        deviceRegisteredAt: null,
+        updatedAt: new Date().toISOString(),
+      });
+      invalidateUsersCache();
+      setEditingUser(prev =>
+        prev && prev.uid === uid
+          ? {
+              ...prev,
+              registeredDeviceId: null,
+              registeredDeviceName: null,
+              registeredDevicePlatform: null,
+              deviceRegisteredAt: null,
+            }
+          : prev
+      );
+      toast.success(`${displayName || '사원'}의 등록 기기가 초기화되었습니다.`, {
+        description: '다음 로그인 시 새 기기가 자동으로 등록됩니다.',
+      });
+    } catch (error) {
+      console.error('Reset device error:', error);
+      toast.error('기기 초기화 중 오류가 발생했습니다.');
     }
   };
 
@@ -1235,6 +1273,11 @@ export const EmployeeManagement: React.FC = () => {
                             <span className="font-mono text-[10px] font-black text-muted-foreground uppercase tracking-widest">{user.employeeId}</span>
                             <Badge variant="secondary" className="bg-muted text-foreground/70 text-[9px] font-bold px-1.5 h-5">{user.position}</Badge>
                             {user.jobRole && <Badge variant="outline" className="text-[9px] font-bold px-1.5 h-5 border-border text-muted-foreground">{user.jobRole}</Badge>}
+                            {user.deviceLockExempt ? (
+                              <Badge variant="outline" className="text-[9px] font-bold px-1.5 h-5 border-blue-500/30 text-blue-500 bg-blue-500/10">다중기기</Badge>
+                            ) : user.registeredDeviceId ? (
+                              <Badge variant="outline" className="text-[9px] font-bold px-1.5 h-5 border-emerald-500/30 text-emerald-500 bg-emerald-500/10">기기등록</Badge>
+                            ) : null}
                             {(profile?.role === 'CEO' || profile?.role === 'SAFETY_MANAGER') && (
                               <Button 
                                 variant="ghost" 
@@ -1777,6 +1820,81 @@ export const EmployeeManagement: React.FC = () => {
                 <div className="h-12" />
               </div>
             </div>
+
+            {isHRAdmin && editingUser && (
+              <div className="space-y-3 pt-4 border-t border-border">
+                <div className="flex items-center justify-between">
+                  <label className="text-[10px] font-black text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-1.5">
+                    <Smartphone className="w-3.5 h-3.5 text-primary" /> 로그인 전용 기기 관리
+                  </label>
+                  {editingUser.deviceLockExempt ? (
+                    <Badge variant="outline" className="text-[10px] font-black border-blue-500/30 text-blue-500 bg-blue-500/10">
+                      다중 기기 허용
+                    </Badge>
+                  ) : editingUser.registeredDeviceId ? (
+                    <Badge variant="outline" className="text-[10px] font-black border-emerald-500/30 text-emerald-500 bg-emerald-500/10">
+                      기기 잠금 활성
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="text-[10px] font-black border-border text-muted-foreground">
+                      미등록
+                    </Badge>
+                  )}
+                </div>
+                <div className="p-4 rounded-2xl bg-muted/50 border border-border space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-xs font-black text-foreground truncate">
+                        {editingUser.registeredDeviceName || '등록된 전용 기기 없음'}
+                      </p>
+                      <p className="text-[10px] font-bold text-muted-foreground">
+                        {editingUser.registeredDeviceId
+                          ? `식별코드 #${formatShortDeviceId(editingUser.registeredDeviceId)} · ${editingUser.deviceRegisteredAt ? editingUser.deviceRegisteredAt.slice(0, 10) : ''}`
+                          : '최초 로그인 시 사용 중인 기기가 자동 등록됩니다.'}
+                      </p>
+                    </div>
+                    {editingUser.registeredDeviceId && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-9 px-3 rounded-xl text-xs font-black border-rose-500/30 text-rose-500 hover:bg-rose-500/10 shrink-0"
+                        onClick={() => handleResetUserDevice(editingUser.uid, editingUser.displayName)}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5 mr-1" /> 기기 초기화
+                      </Button>
+                    )}
+                  </div>
+                  <div
+                    onClick={() =>
+                      setEditingUser(prev =>
+                        prev ? { ...prev, deviceLockExempt: !prev.deviceLockExempt } : null
+                      )
+                    }
+                    className={cn(
+                      'flex items-center justify-between gap-3 p-3 rounded-xl border transition-all cursor-pointer',
+                      editingUser.deviceLockExempt
+                        ? 'bg-blue-500/10 border-blue-500/30 text-foreground'
+                        : 'bg-background/60 border-border text-muted-foreground'
+                    )}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <ShieldCheck className={cn('w-4 h-4 shrink-0', editingUser.deviceLockExempt ? 'text-blue-500' : 'text-muted-foreground')} />
+                      <div className="min-w-0">
+                        <p className="text-xs font-black text-foreground">다중 기기 허용 (기기 잠금 예외)</p>
+                        <p className="text-[10px] font-bold text-muted-foreground truncate">PC와 모바일 등 여러 기기에서 동시 로그인을 허용합니다.</p>
+                      </div>
+                    </div>
+                    <div className={cn(
+                      'w-5 h-5 rounded-md border-2 flex items-center justify-center shrink-0',
+                      editingUser.deviceLockExempt ? 'bg-blue-500 border-blue-500 text-white' : 'border-border text-transparent'
+                    )}>
+                      <CheckCircle2 className="w-3 h-3" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {isHRAdmin && (
               <div className="space-y-4 pt-4 border-t border-border">

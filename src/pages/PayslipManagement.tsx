@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { collection, query, getDocs, setDoc, doc, deleteDoc, where } from 'firebase/firestore';
+import { collection, query, getDocs, setDoc, doc, deleteDoc, where, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
 import { getCachedUsers } from '../services/firestoreCacheService';
 import { Payslip, PayslipExtraItem, UserProfile } from '../types';
@@ -59,6 +59,8 @@ const PayslipManagement: React.FC = () => {
   const [payslipToDelete, setPayslipToDelete] = useState<{ id: string; userName: string } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [partialSaveConfirmOpen, setPartialSaveConfirmOpen] = useState(false);
+  const [isParsingText, setIsParsingText] = useState(false);
+  const [saveProgress, setSaveProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Global custom extra item quick-apply inputs (for parsedData)
   const [bulkExtraType, setBulkExtraType] = useState<'EARNING' | 'DEDUCTION'>('EARNING');
@@ -143,35 +145,40 @@ const PayslipManagement: React.FC = () => {
     }
   };
 
-  // Handle Text Paste Parsing
+  // Handle Text Paste Parsing (yields frame so large pastes never freeze UI)
   const handleParsePastedText = () => {
     if (!pastedText.trim()) {
       toast.warning('붙여넣을 엑셀 내용을 입력란에 넣어주세요.');
       return;
     }
 
-    try {
-      const matrix = splitPastedSpreadsheetText(pastedText);
-      const processed = parsePayslipMatrix(matrix, month, allUsers);
+    setIsParsingText(true);
+    setTimeout(() => {
+      try {
+        const matrix = splitPastedSpreadsheetText(pastedText);
+        const processed = parsePayslipMatrix(matrix, month, allUsers);
 
-      if (processed.length === 0) {
-        toast.error('유효한 급여 데이터를 인식하지 못했습니다. 성명(또는 사번)과 급여 항목 열이 포함되어 있는지 확인해주세요.');
-        return;
+        if (processed.length === 0) {
+          toast.error('유효한 급여 데이터를 인식하지 못했습니다. 성명(또는 사번)과 급여 항목 열이 포함되어 있는지 확인해주세요.');
+          return;
+        }
+
+        setParsedData(processed);
+        const empIdMatched = processed.filter(p => p.uid && p.matchStatus === 'MATCHED_EMP_ID').length;
+        const nameMatched = processed.filter(p => p.uid && p.matchStatus === 'MATCHED_NAME').length;
+        const matchedCount = empIdMatched + nameMatched;
+        toast.success(
+          nameMatched > 0
+            ? `총 ${processed.length}명 중 ${matchedCount}명 매칭 완료 (사번 ${empIdMatched}명 · 이름 자동매칭 ${nameMatched}명)`
+            : `총 ${processed.length}명의 데이터 중 ${matchedCount}명이 일치하여 매칭되었습니다!`
+        );
+      } catch (err: any) {
+        console.error('Error parsing pasted text:', err);
+        toast.error('붙여넣은 텍스트 분석 중 오류가 발생했습니다.');
+      } finally {
+        setIsParsingText(false);
       }
-
-      setParsedData(processed);
-      const empIdMatched = processed.filter(p => p.uid && p.matchStatus === 'MATCHED_EMP_ID').length;
-      const nameMatched = processed.filter(p => p.uid && p.matchStatus === 'MATCHED_NAME').length;
-      const matchedCount = empIdMatched + nameMatched;
-      toast.success(
-        nameMatched > 0
-          ? `총 ${processed.length}명 중 ${matchedCount}명 매칭 완료 (사번 ${empIdMatched}명 · 이름 자동매칭 ${nameMatched}명)`
-          : `총 ${processed.length}명의 데이터 중 ${matchedCount}명이 일치하여 매칭되었습니다!`
-      );
-    } catch (err: any) {
-      console.error('Error parsing pasted text:', err);
-      toast.error('붙여넣은 텍스트 분석 중 오류가 발생했습니다.');
-    }
+    }, 16);
   };
 
   // Handle Excel File Upload (alternative when file upload is permitted)
@@ -376,59 +383,71 @@ const PayslipManagement: React.FC = () => {
     }
   };
 
-  // Save all matched payslips into Firestore
+  // Save all matched payslips into Firestore using chunked writeBatch (supports hundreds of employees fast & reliably)
   const executeSaveAll = async (readyItems: ParsedPayslipItem[]) => {
     setPartialSaveConfirmOpen(false);
     setLoading(true);
+    setSaveProgress({ done: 0, total: readyItems.length });
     try {
+      const CHUNK_SIZE = 250;
+      const createdAtIso = new Date().toISOString();
       let savedCount = 0;
-      for (const item of readyItems) {
-        const docId = `${item.uid}_${month}`;
-        
-        const payload: Payslip = {
-          id: docId,
-          uid: item.uid!,
-          employeeId: item.employeeId || '',
-          userName: item.userName || '',
-          month: month,
-          workDays: item.workDays ?? 0,
-          baseHours: item.baseHours ?? 0,
-          weeklyHolidayHours: item.weeklyHolidayHours ?? 0,
-          paidLeaveHours: item.paidLeaveHours ?? 0,
-          trainingHours: item.trainingHours ?? 0,
-          otherHours: item.otherHours ?? 0,
-          monthlyLeaveHours: item.monthlyLeaveHours ?? 0,
-          holidayWorkHours: item.holidayWorkHours ?? 0,
-          overtimeHours: item.overtimeHours ?? 0,
-          totalHours: item.totalHours ?? 0,
-          hourlyRate: item.hourlyRate ?? 0,
-          baseSalary: item.baseSalary ?? 0,
-          experienceAllowance: item.experienceAllowance ?? 0,
-          otherAllowance: item.otherAllowance ?? 0,
-          annualLeaveAllowance: item.annualLeaveAllowance ?? 0,
-          mealAllowance: item.mealAllowance ?? 0,
-          extraAllowance: item.extraAllowance ?? 0,
-          customEarnings: item.customEarnings || [],
-          totalEarnings: item.totalEarnings ?? 0,
-          incomeTax: item.incomeTax ?? 0,
-          localIncomeTax: item.localIncomeTax ?? 0,
-          healthInsurance: item.healthInsurance ?? 0,
-          nationalPension: item.nationalPension ?? 0,
-          employmentInsurance: item.employmentInsurance ?? 0,
-          mealDeduction: item.mealDeduction ?? 0,
-          laundryDeduction: item.laundryDeduction ?? 0,
-          customDeductions: item.customDeductions || [],
-          totalDeductions: item.totalDeductions ?? 0,
-          netPay: item.netPay ?? 0,
-          annualLeaveBaseDate: item.annualLeaveBaseDate || '',
-          createdAt: new Date().toISOString()
-        };
 
-        await setDoc(doc(db, 'payslips', docId), payload, { merge: true });
-        savedCount++;
+      for (let i = 0; i < readyItems.length; i += CHUNK_SIZE) {
+        const chunk = readyItems.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+
+        for (const item of chunk) {
+          const docId = `${item.uid}_${month}`;
+          const payload: Payslip = {
+            id: docId,
+            uid: item.uid!,
+            employeeId: item.employeeId || '',
+            userName: item.userName || '',
+            month: month,
+            workDays: item.workDays ?? 0,
+            baseHours: item.baseHours ?? 0,
+            weeklyHolidayHours: item.weeklyHolidayHours ?? 0,
+            paidLeaveHours: item.paidLeaveHours ?? 0,
+            trainingHours: item.trainingHours ?? 0,
+            otherHours: item.otherHours ?? 0,
+            monthlyLeaveHours: item.monthlyLeaveHours ?? 0,
+            holidayWorkHours: item.holidayWorkHours ?? 0,
+            overtimeHours: item.overtimeHours ?? 0,
+            totalHours: item.totalHours ?? 0,
+            hourlyRate: item.hourlyRate ?? 0,
+            baseSalary: item.baseSalary ?? 0,
+            experienceAllowance: item.experienceAllowance ?? 0,
+            otherAllowance: item.otherAllowance ?? 0,
+            annualLeaveAllowance: item.annualLeaveAllowance ?? 0,
+            mealAllowance: item.mealAllowance ?? 0,
+            extraAllowance: item.extraAllowance ?? 0,
+            customEarnings: item.customEarnings || [],
+            totalEarnings: item.totalEarnings ?? 0,
+            incomeTax: item.incomeTax ?? 0,
+            localIncomeTax: item.localIncomeTax ?? 0,
+            healthInsurance: item.healthInsurance ?? 0,
+            nationalPension: item.nationalPension ?? 0,
+            employmentInsurance: item.employmentInsurance ?? 0,
+            mealDeduction: item.mealDeduction ?? 0,
+            laundryDeduction: item.laundryDeduction ?? 0,
+            banhoebiDeduction: item.banhoebiDeduction ?? 0,
+            customDeductions: item.customDeductions || [],
+            totalDeductions: item.totalDeductions ?? 0,
+            netPay: item.netPay ?? 0,
+            annualLeaveBaseDate: item.annualLeaveBaseDate || '',
+            createdAt: createdAtIso
+          };
+
+          batch.set(doc(db, 'payslips', docId), payload, { merge: true });
+        }
+
+        await batch.commit();
+        savedCount += chunk.length;
+        setSaveProgress({ done: savedCount, total: readyItems.length });
       }
 
-      toast.success(`🎉 ${savedCount}명의 급여명세서가 해당 임직원 계정으로 정확히 등록되었습니다!`);
+      toast.success(`🎉 ${savedCount}명의 급여명세서가 일괄 등록되었습니다!`);
       setParsedData([]);
       setPastedText('');
       fetchExistingPayslips();
@@ -438,6 +457,7 @@ const PayslipManagement: React.FC = () => {
       toast.error('급여명세서 저장 중 오류가 발생했습니다.');
     } finally {
       setLoading(false);
+      setSaveProgress(null);
     }
   };
 
@@ -464,16 +484,12 @@ const PayslipManagement: React.FC = () => {
   const insertSampleData = () => {
     const emp1Name = allUsers[0]?.displayName || '문석주';
     const sample = [
-      'NO\t성  명\t총\t과       세       급       여       액\t\t\t\t\t\t\t\t수       당\t\t\t기   타   급   여   액\t\t\t\t\t\t공              제              내              역\t\t\t\t\t\t\t\t지 급 액',
-      '\t\t작\t정\t주\t유\t교\t기\t시\t시\t시간급여\t수\t기\t\t\t휴  일\t연  장\t중\t기타\t(다)\t갑\t주\t건  강\t국  민\t고  용\t식\t세\t공제액계\t',
-      '\t\t업\t\t\t\t\t\t간\t\t액    계\t\t\t합    계\t년  휴\t\t가  급\t식\t급여액\t\t근\t민\t\t\t\t권\t탁\t\t(다 - 라)',
-      '\t\t일\t취\t차\t휴\t육\t타\t계\t급\t(가)\t당\t타\t(나)\t\t근  로\t야  간\t대\t(다)\t(나 + 다)\t세\t세\t보  험\t연  금\t보  험\t대\t비\t(라)\t',
-      `24\t${emp1Name}\t\t205\t32\t16\t8\t\t261\t\t3,500,000\t\t\t3,500,000\t4\t0\t55\t\t0\t3,500,000\t127,220\t12,720\t142,350\t160,880\t31,500\t7,700\t\t482,370\t3,017,630`,
-      '\t\t\t\t\t\t\t\t\t\t\t\t\t\t0\t0\t0\t0\t\t\t\t\t\t\t\t\t\t\t'
+      'NO\t성 명\t출근일수\t정취\t주차\t유휴\t교육\t기타시간\t월휴\t휴일근로\t연장근로\t시간계\t시급\t시간급여액(가)\t경력\t기타수당\t년차\t중식\t기타\t수당급여액(나)\t총급여액(다)(가+나)\t소득세\t지방소득세\t건강보험\t국민연금\t고용보험\t식권대\t세탁비\t반회비\t연차기준일\t공제액계(라)\t지급액(다-라)',
+      `1\t${emp1Name}\t0\t184\t40\t0\t0\t0\t16\t0\t36.5\t276.5\t0\t3,500,000\t0\t0\t0.0\t0\t0\t0\t3,500,000\t127,220\t12,720\t142,350\t160,880\t39,600\t0\t0\t20,000\t2026.07.20\t502,770\t2,997,230`,
     ].join('\n');
 
     setPastedText(sample);
-    toast.info('사내 급여대장(다단 병합 헤더 포함) 샘플이 입력되었습니다. [데이터 분석 및 사번·이름 자동 매칭] 버튼을 눌러보세요.');
+    toast.info('급여명세서 양식 기준 샘플이 입력되었습니다. [데이터 분석 및 사번·이름 자동 매칭] 버튼을 눌러보세요.');
   };
 
   // Filtered parsed data for the preview table
@@ -508,13 +524,12 @@ const PayslipManagement: React.FC = () => {
   // Download template excel file
   const downloadTemplate = () => {
     const data = [
-      ['사번', '성명', '기본급', '경력수당', '식대', '연장근로', '총급여액', '갑근세', '주민세', '건강보험', '국민연금', '고용보험', '공제액계', '지급액', '연차기준일'],
-      ['x66626', '문서주', 3500000, 0, 100000, 0, 3600000, 127220, 12720, 146420, 171000, 31500, 488860, 3111140, '2026.01.01'],
-      ['X201802', '성재윤', 3200000, 50000, 100000, 0, 3350000, 110000, 11000, 135000, 150000, 28000, 434000, 2916000, '2026.01.01']
+      ['사번', '성명', '출근일수', '정취', '주차', '유휴', '교육', '기타시간', '월휴', '휴일근로', '연장근로', '시간계', '시급', '시간급여액(가)', '경력', '기타수당', '년차', '중식', '기타', '총급여액(다)(가+나)', '소득세', '지방소득세', '건강보험', '국민연금', '고용보험', '식권대', '세탁비', '반회비', '연차기준일', '공제액계(라)', '지급액(다-라)'],
+      ['x66626', '문석주', 0, 184, 40, 0, 0, 0, 16, 0, 36.5, 276.5, 0, 3500000, 0, 0, 0.0, 0, 0, 3500000, 127220, 12720, 142350, 160880, 39600, 0, 0, 20000, '2026.07.20', 502770, 2997230],
     ];
 
     const ws = utils.aoa_to_sheet(data);
-    ws['!cols'] = [{ wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }, { wch: 15 }];
+    ws['!cols'] = data[0].map(() => ({ wch: 14 }));
     const wb = utils.book_new();
     utils.book_append_sheet(wb, ws, '급여명세서양식');
     
@@ -673,27 +688,37 @@ const PayslipManagement: React.FC = () => {
           </div>
 
           {/* Paste Textarea */}
-          <textarea
-            value={pastedText}
-            onChange={(e) => setPastedText(e.target.value)}
-            placeholder={`[사용 방법 - 사내 급여대장 다단 병합 표 그대로 지원]\n1. 엑셀 급여대장 전체(상단 'NO  성 명  총  과세급여액 ...' 다단 제목 포함)를 드래그 복사(Ctrl+C)합니다.\n2. 아래 상자에 그대로 붙여넣기(Ctrl+V) 하세요.\n3. 세로로 쪼개진 병합 헤더(정취·주차·갑근세·건강보험·국민연금 등)와 직원별 2줄 병합 행(0 0 0 0), 사번 없는 '성명' 매칭까지 모두 자동 처리됩니다.`}
-            rows={8}
-            className="w-full bg-background border border-border rounded-2xl p-4 text-xs font-mono text-foreground focus:ring-2 focus:ring-primary focus:border-transparent outline-none transition-all placeholder:text-muted-foreground/40 leading-relaxed"
-          />
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground font-bold px-1">
+              <span>전 사원 대용량 복사·붙여넣기(수백 명 동시 처리·청크 일괄 저장) 지원</span>
+              {pastedText && (
+                <span className="font-mono text-primary">
+                  {pastedText.split(/\r?\n/).length.toLocaleString()}줄 · {pastedText.length.toLocaleString()}자
+                </span>
+              )}
+            </div>
+            <textarea
+              value={pastedText}
+              onChange={(e) => setPastedText(e.target.value)}
+              placeholder={`[사용 방법 - 전 사원 급여대장 다단 병합 표 그대로 지원]\n1. 엑셀 급여대장에서 전 사원 영역(상단 'NO  성 명  총  과세급여액 ...' 다단 제목 포함)을 모두 복사(Ctrl+C)합니다.\n2. 아래 상자에 그대로 붙여넣기(Ctrl+V) 하세요. (수백 명 대용량 텍스트도 지연 없이 한 번에 분석됩니다)\n3. 교육 · 소득세 · 지방소득세 · 반회비 항목 및 세로 병합 헤더, 사번 없는 '성명' 자동매칭까지 모두 지원합니다.`}
+              rows={9}
+              className="w-full bg-background border border-border rounded-2xl p-4 text-xs font-mono text-foreground focus:ring-2 focus:ring-primary focus:border-transparent outline-none transition-all placeholder:text-muted-foreground/40 leading-relaxed"
+            />
+          </div>
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>다단 병합 헤더 · 2줄 합쳐진 셀 · 사번 누락(이름 자동매칭)을 모두 지원하며 파일 반출 없이 안전하게 등록됩니다.</span>
+              <span>대용량 전 사원 복사·다단 병합 헤더·사번 누락(이름 자동매칭)을 모두 지원하며 청크 배치로 안전하게 저장됩니다.</span>
             </div>
 
             <Button
               onClick={handleParsePastedText}
-              disabled={!pastedText.trim()}
+              disabled={!pastedText.trim() || isParsingText}
               className="bg-primary hover:bg-primary/90 text-primary-foreground font-black rounded-xl px-6 h-11 gap-2 cursor-pointer shadow-md"
             >
-              <UserCheck className="w-4 h-4" />
-              데이터 분석 및 사번·이름 자동 매칭
+              {isParsingText ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserCheck className="w-4 h-4" />}
+              {isParsingText ? '대용량 데이터 분석 중...' : '데이터 분석 및 사번·이름 자동 매칭'}
             </Button>
           </div>
         </div>
@@ -810,7 +835,9 @@ const PayslipManagement: React.FC = () => {
                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl px-5 h-10 gap-2 cursor-pointer shadow-lg shadow-emerald-600/20"
               >
                 {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                매칭된 {stats.matched}명 급여명세서 최종 일괄 저장
+                {loading && saveProgress
+                  ? `일괄 저장 중 (${saveProgress.done}/${saveProgress.total})`
+                  : `매칭된 ${stats.matched}명 급여명세서 최종 일괄 저장`}
               </Button>
             </div>
           </div>

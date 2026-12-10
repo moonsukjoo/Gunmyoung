@@ -51,6 +51,14 @@ export interface UserProfile {
   impactDetectedAt?: string;
   workScheduleSettings?: EmployeeWorkScheduleSettings;
   assignedJigId?: string;
+  registeredDeviceId?: string | null;
+  registeredDeviceName?: string | null;
+  registeredDevicePlatform?: string | null;
+  deviceRegisteredAt?: string | null;
+  deviceLockExempt?: boolean;
+  lastLoginDeviceId?: string | null;
+  lastLoginDeviceName?: string | null;
+  lastLoginAt?: string | null;
 }
 
 export type SchedulePresetType = 'REGULAR' | 'EARLY' | 'OFFICE' | 'NIGHT' | 'CUSTOM';
@@ -519,6 +527,7 @@ export interface Payslip {
   employmentInsurance: number;
   mealDeduction: number;
   laundryDeduction: number;
+  banhoebiDeduction?: number; // 반회비
   customDeductions?: PayslipExtraItem[];
   totalDeductions: number;
   netPay: number;

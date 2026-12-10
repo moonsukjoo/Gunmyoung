@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { collection, query, getDocs, orderBy, doc, deleteDoc, setDoc, where, getDoc } from 'firebase/firestore';
+import { collection, query, getDocs, orderBy, doc, deleteDoc, setDoc, where, writeBatch } from 'firebase/firestore';
 import { db } from '../firebase';
+import { getCachedUsers } from '../services/firestoreCacheService';
 import { Payslip, PayslipExtraItem, UserProfile } from '../types';
 import PCAdminLayout from '../components/PCAdminLayout';
 import { 
@@ -54,6 +55,8 @@ const PCAdminPayslip: React.FC = () => {
   const [pasteText, setPasteText] = useState('');
   const [parsedItems, setParsedItems] = useState<ParsedPayslipItem[]>([]);
   const [savingBulk, setSavingBulk] = useState(false);
+  const [isParsingBulk, setIsParsingBulk] = useState(false);
+  const [bulkSaveProgress, setBulkSaveProgress] = useState<{ done: number; total: number } | null>(null);
   const [deletingPayslip, setDeletingPayslip] = useState(false);
   const [confirmPartialBulk, setConfirmPartialBulk] = useState(false);
   
@@ -88,6 +91,7 @@ const PCAdminPayslip: React.FC = () => {
     employmentInsurance: '27000',
     mealDeduction: '0',
     laundryDeduction: '0',
+    banhoebiDeduction: '0',
   });
 
   useEffect(() => {
@@ -95,9 +99,9 @@ const PCAdminPayslip: React.FC = () => {
   }, [selectedMonth]);
 
   useEffect(() => {
-    getDocs(collection(db, 'users'))
-      .then((snap) => {
-        setAllUsers(snap.docs.map((d) => ({ ...(d.data() as UserProfile), uid: d.id })));
+    getCachedUsers()
+      .then((list) => {
+        setAllUsers(list);
       })
       .catch((err) => console.warn('Failed to preload users for name matching:', err));
   }, []);
@@ -185,6 +189,7 @@ const PCAdminPayslip: React.FC = () => {
       employmentInsurance: '27000',
       mealDeduction: '0',
       laundryDeduction: '0',
+      banhoebiDeduction: '0',
     });
   };
 
@@ -223,6 +228,7 @@ const PCAdminPayslip: React.FC = () => {
       employmentInsurance: String(payslip.employmentInsurance ?? 0),
       mealDeduction: String(payslip.mealDeduction ?? 0),
       laundryDeduction: String(payslip.laundryDeduction ?? 0),
+      banhoebiDeduction: String(payslip.banhoebiDeduction ?? 0),
     });
     setIsAddModalOpen(true);
   };
@@ -309,13 +315,14 @@ const PCAdminPayslip: React.FC = () => {
       const employmentInsurance = Number(newPayslip.employmentInsurance) || 0;
       const mealDeduction = Number(newPayslip.mealDeduction) || 0;
       const laundryDeduction = Number(newPayslip.laundryDeduction) || 0;
+      const banhoebiDeduction = Number(newPayslip.banhoebiDeduction) || 0;
       const customDeductionsSum = finalCustomDeductions.reduce((s, item) => s + (Number(item.amount) || 0), 0);
 
       const totalEarnings =
         baseSalary +
         experienceAllowance +
         otherAllowance +
-        annualLeaveAllowance +
+        (annualLeaveAllowance >= 1000 ? annualLeaveAllowance : 0) +
         mealAllowance +
         extraAllowance +
         customEarningsSum;
@@ -327,6 +334,7 @@ const PCAdminPayslip: React.FC = () => {
         employmentInsurance +
         mealDeduction +
         laundryDeduction +
+        banhoebiDeduction +
         customDeductionsSum;
       const netPay = totalEarnings - totalDeductions;
 
@@ -362,6 +370,7 @@ const PCAdminPayslip: React.FC = () => {
         employmentInsurance,
         mealDeduction,
         laundryDeduction,
+        banhoebiDeduction,
         customDeductions: finalCustomDeductions,
         totalDeductions,
         netPay,
@@ -384,16 +393,17 @@ const PCAdminPayslip: React.FC = () => {
       const data = [
         ['항목', '예시 데이터 (이 열을 복사해서 여러 명을 추가하세요)'],
         ['사번', 'x66626'],
-        ['성명', '문서주'],
-        ['정취', 160],
-        ['주차', 32],
-        ['유휴', 8],
-        ['훈련', 0],
+        ['성명', '문석주'],
+        ['출근일수', 0],
+        ['정취', 184],
+        ['주차', 40],
+        ['유휴', 0],
+        ['교육', 0],
         ['기타시간', 0],
-        ['월휴', 24],
+        ['월휴', 16],
         ['휴일근로', 0],
-        ['연장근로', 11],
-        ['시간계', 235],
+        ['연장근로', 36.5],
+        ['시간계', 276.5],
         ['시급', 0],
         ['시간급여액(가)', 3500000],
         ['경력', 0],
@@ -401,17 +411,18 @@ const PCAdminPayslip: React.FC = () => {
         ['년차', 0.0],
         ['중식', 0],
         ['기타', 0],
-        ['총급여액', 3500000],
-        ['갑근세', 127220],
-        ['주민세', 12720],
-        ['건강보험', 146420],
-        ['국민연금', 171000],
-        ['고용보험', 31500],
+        ['총급여액(다)(가+나)', 3500000],
+        ['소득세', 127220],
+        ['지방소득세', 12720],
+        ['건강보험', 142350],
+        ['국민연금', 160880],
+        ['고용보험', 39600],
         ['식권대', 0],
         ['세탁비', 0],
-        ['공제액계', 488860],
-        ['지급액', 3011140],
-        ['연차기준일', '2025.12.01']
+        ['반회비', 20000],
+        ['공제액계(라)', 502770],
+        ['지급액(다-라)', 2997230],
+        ['연차기준일', '2026.07.20']
       ];
 
       const XLSX = await import('xlsx');
@@ -468,23 +479,28 @@ const PCAdminPayslip: React.FC = () => {
       toast.warning('붙여넣을 엑셀 급여대장 내용을 입력해 주세요.');
       return;
     }
-    try {
-      const matrix = splitPastedSpreadsheetText(pasteText);
-      const parsed = parsePayslipMatrix(matrix, selectedMonth, allUsers);
-      if (parsed.length === 0) {
-        toast.error('인식된 급여 데이터가 없습니다. 상단 헤더(성명 포함)와 데이터 행을 함께 복사해 주세요.');
-        return;
+    setIsParsingBulk(true);
+    setTimeout(() => {
+      try {
+        const matrix = splitPastedSpreadsheetText(pasteText);
+        const parsed = parsePayslipMatrix(matrix, selectedMonth, allUsers);
+        if (parsed.length === 0) {
+          toast.error('인식된 급여 데이터가 없습니다. 상단 헤더(성명 포함)와 데이터 행을 함께 복사해 주세요.');
+          return;
+        }
+        setParsedItems(parsed);
+        const empIdCnt = parsed.filter((p) => p.uid && p.matchStatus === 'MATCHED_EMP_ID').length;
+        const nameCnt = parsed.filter((p) => p.uid && p.matchStatus === 'MATCHED_NAME').length;
+        toast.success(
+          `총 ${parsed.length}명 분석 완료 (매칭 ${empIdCnt + nameCnt}명 · 사번 ${empIdCnt} / 이름 ${nameCnt})`
+        );
+      } catch (e) {
+        console.error('Bulk paste parse error:', e);
+        toast.error('붙여넣기 데이터 분석 중 오류가 발생했습니다.');
+      } finally {
+        setIsParsingBulk(false);
       }
-      setParsedItems(parsed);
-      const empIdCnt = parsed.filter((p) => p.uid && p.matchStatus === 'MATCHED_EMP_ID').length;
-      const nameCnt = parsed.filter((p) => p.uid && p.matchStatus === 'MATCHED_NAME').length;
-      toast.success(
-        `총 ${parsed.length}명 분석 완료 (매칭 ${empIdCnt + nameCnt}명 · 사번 ${empIdCnt} / 이름 ${nameCnt})`
-      );
-    } catch (e) {
-      console.error('Bulk paste parse error:', e);
-      toast.error('붙여넣기 데이터 분석 중 오류가 발생했습니다.');
-    }
+    }, 16);
   };
 
   const handleAssignBulkUser = (index: number, uid: string) => {
@@ -508,12 +524,8 @@ const PCAdminPayslip: React.FC = () => {
   const handleInsertSampleBulk = () => {
     const emp1Name = allUsers[0]?.displayName || '문석주';
     const sample = [
-      'NO\t성  명\t총\t과       세       급       여       액\t\t\t\t\t\t\t\t수       당\t\t\t기   타   급   여   액\t\t\t\t\t\t공              제              내              역\t\t\t\t\t\t\t\t지 급 액',
-      '\t\t작\t정\t주\t유\t교\t기\t시\t시\t시간급여\t수\t기\t\t\t휴  일\t연  장\t중\t기타\t(다)\t갑\t주\t건  강\t국  민\t고  용\t식\t세\t공제액계\t',
-      '\t\t업\t\t\t\t\t\t간\t\t액    계\t\t\t합    계\t년  휴\t\t가  급\t식\t급여액\t\t근\t민\t\t\t\t권\t탁\t\t(다 - 라)',
-      '\t\t일\t취\t차\t휴\t육\t타\t계\t급\t(가)\t당\t타\t(나)\t\t근  로\t야  간\t대\t(다)\t(나 + 다)\t세\t세\t보  험\t연  금\t보  험\t대\t비\t(라)\t',
-      `24\t${emp1Name}\t\t205\t32\t16\t8\t\t261\t\t3,500,000\t\t\t3,500,000\t4\t0\t55\t\t0\t3,500,000\t127,220\t12,720\t142,350\t160,880\t31,500\t7,700\t\t482,370\t3,017,630`,
-      '\t\t\t\t\t\t\t\t\t\t\t\t\t\t0\t0\t0\t0\t\t\t\t\t\t\t\t\t\t\t'
+      'NO\t성 명\t출근일수\t정취\t주차\t유휴\t교육\t기타시간\t월휴\t휴일근로\t연장근로\t시간계\t시급\t시간급여액(가)\t경력\t기타수당\t년차\t중식\t기타\t수당급여액(나)\t총급여액(다)(가+나)\t소득세\t지방소득세\t건강보험\t국민연금\t고용보험\t식권대\t세탁비\t반회비\t연차기준일\t공제액계(라)\t지급액(다-라)',
+      `1\t${emp1Name}\t0\t184\t40\t0\t0\t0\t16\t0\t36.5\t276.5\t0\t3,500,000\t0\t0\t0.0\t0\t0\t0\t3,500,000\t127,220\t12,720\t142,350\t160,880\t39,600\t0\t0\t20,000\t2026.07.20\t502,770\t2,997,230`,
     ].join('\n');
     setPasteText(sample);
   };
@@ -562,52 +574,66 @@ const PCAdminPayslip: React.FC = () => {
     setConfirmPartialBulk(false);
 
     setSavingBulk(true);
+    setBulkSaveProgress({ done: 0, total: readyItems.length });
     try {
+      const CHUNK_SIZE = 250;
+      const createdAtIso = new Date().toISOString();
       let savedCount = 0;
-      for (const item of readyItems) {
-        const docId = `${item.uid}_${selectedMonth}`;
-        const payload: Payslip = {
-          id: docId,
-          uid: item.uid!,
-          employeeId: item.employeeId || '',
-          userName: item.userName || '',
-          month: selectedMonth,
-          workDays: item.workDays ?? 0,
-          baseHours: item.baseHours ?? 0,
-          weeklyHolidayHours: item.weeklyHolidayHours ?? 0,
-          paidLeaveHours: item.paidLeaveHours ?? 0,
-          trainingHours: item.trainingHours ?? 0,
-          otherHours: item.otherHours ?? 0,
-          monthlyLeaveHours: item.monthlyLeaveHours ?? 0,
-          holidayWorkHours: item.holidayWorkHours ?? 0,
-          overtimeHours: item.overtimeHours ?? 0,
-          totalHours: item.totalHours ?? 0,
-          hourlyRate: item.hourlyRate ?? 0,
-          baseSalary: item.baseSalary ?? 0,
-          experienceAllowance: item.experienceAllowance ?? 0,
-          otherAllowance: item.otherAllowance ?? 0,
-          annualLeaveAllowance: item.annualLeaveAllowance ?? 0,
-          mealAllowance: item.mealAllowance ?? 0,
-          extraAllowance: item.extraAllowance ?? 0,
-          customEarnings: item.customEarnings || [],
-          totalEarnings: item.totalEarnings ?? 0,
-          incomeTax: item.incomeTax ?? 0,
-          localIncomeTax: item.localIncomeTax ?? 0,
-          healthInsurance: item.healthInsurance ?? 0,
-          nationalPension: item.nationalPension ?? 0,
-          employmentInsurance: item.employmentInsurance ?? 0,
-          mealDeduction: item.mealDeduction ?? 0,
-          laundryDeduction: item.laundryDeduction ?? 0,
-          customDeductions: item.customDeductions || [],
-          totalDeductions: item.totalDeductions ?? 0,
-          netPay: item.netPay ?? 0,
-          annualLeaveBaseDate: item.annualLeaveBaseDate || '',
-          createdAt: new Date().toISOString(),
-        };
-        await setDoc(doc(db, 'payslips', docId), payload, { merge: true });
-        savedCount++;
+
+      for (let i = 0; i < readyItems.length; i += CHUNK_SIZE) {
+        const chunk = readyItems.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+
+        for (const item of chunk) {
+          const docId = `${item.uid}_${selectedMonth}`;
+          const payload: Payslip = {
+            id: docId,
+            uid: item.uid!,
+            employeeId: item.employeeId || '',
+            userName: item.userName || '',
+            month: selectedMonth,
+            workDays: item.workDays ?? 0,
+            baseHours: item.baseHours ?? 0,
+            weeklyHolidayHours: item.weeklyHolidayHours ?? 0,
+            paidLeaveHours: item.paidLeaveHours ?? 0,
+            trainingHours: item.trainingHours ?? 0,
+            otherHours: item.otherHours ?? 0,
+            monthlyLeaveHours: item.monthlyLeaveHours ?? 0,
+            holidayWorkHours: item.holidayWorkHours ?? 0,
+            overtimeHours: item.overtimeHours ?? 0,
+            totalHours: item.totalHours ?? 0,
+            hourlyRate: item.hourlyRate ?? 0,
+            baseSalary: item.baseSalary ?? 0,
+            experienceAllowance: item.experienceAllowance ?? 0,
+            otherAllowance: item.otherAllowance ?? 0,
+            annualLeaveAllowance: item.annualLeaveAllowance ?? 0,
+            mealAllowance: item.mealAllowance ?? 0,
+            extraAllowance: item.extraAllowance ?? 0,
+            customEarnings: item.customEarnings || [],
+            totalEarnings: item.totalEarnings ?? 0,
+            incomeTax: item.incomeTax ?? 0,
+            localIncomeTax: item.localIncomeTax ?? 0,
+            healthInsurance: item.healthInsurance ?? 0,
+            nationalPension: item.nationalPension ?? 0,
+            employmentInsurance: item.employmentInsurance ?? 0,
+            mealDeduction: item.mealDeduction ?? 0,
+            laundryDeduction: item.laundryDeduction ?? 0,
+            banhoebiDeduction: item.banhoebiDeduction ?? 0,
+            customDeductions: item.customDeductions || [],
+            totalDeductions: item.totalDeductions ?? 0,
+            netPay: item.netPay ?? 0,
+            annualLeaveBaseDate: item.annualLeaveBaseDate || '',
+            createdAt: createdAtIso,
+          };
+          batch.set(doc(db, 'payslips', docId), payload, { merge: true });
+        }
+
+        await batch.commit();
+        savedCount += chunk.length;
+        setBulkSaveProgress({ done: savedCount, total: readyItems.length });
       }
-      toast.success(`${savedCount}명의 ${selectedMonth} 급여명세서가 정상 등록되었습니다.`);
+
+      toast.success(`${savedCount}명의 ${selectedMonth} 급여명세서가 청크 일괄 저장되었습니다.`);
       setIsPasteModalOpen(false);
       setPasteText('');
       setParsedItems([]);
@@ -617,6 +643,7 @@ const PCAdminPayslip: React.FC = () => {
       toast.error('일괄 저장 중 오류가 발생했습니다.');
     } finally {
       setSavingBulk(false);
+      setBulkSaveProgress(null);
     }
   };
 
@@ -974,7 +1001,7 @@ const PCAdminPayslip: React.FC = () => {
                 <h4 className="text-xs font-extrabold text-red-400 mb-4 flex items-center gap-2">공제 항목 (Deductions)</h4>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                   <div className="space-y-1.5">
-                    <label className="text-[10px] uppercase font-black text-muted-foreground">소득세 (갑근세)</label>
+                    <label className="text-[10px] uppercase font-black text-muted-foreground">소득세</label>
                     <input 
                       type="number" 
                       value={newPayslip.incomeTax}
@@ -983,7 +1010,7 @@ const PCAdminPayslip: React.FC = () => {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-[10px] uppercase font-black text-muted-foreground">지방소득세 (주민세)</label>
+                    <label className="text-[10px] uppercase font-black text-muted-foreground">지방소득세</label>
                     <input 
                       type="number" 
                       value={newPayslip.localIncomeTax}
@@ -992,7 +1019,7 @@ const PCAdminPayslip: React.FC = () => {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-[10px] uppercase font-black text-muted-foreground">건강보험료</label>
+                    <label className="text-[10px] uppercase font-black text-muted-foreground">건강보험</label>
                     <input 
                       type="number" 
                       value={newPayslip.healthInsurance}
@@ -1019,11 +1046,29 @@ const PCAdminPayslip: React.FC = () => {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-[10px] uppercase font-black text-muted-foreground">식권대 / 세탁비 (식권대)</label>
+                    <label className="text-[10px] uppercase font-black text-muted-foreground">식권대</label>
                     <input 
                       type="number" 
                       value={newPayslip.mealDeduction}
                       onChange={(e) => setNewPayslip(prev => ({ ...prev, mealDeduction: e.target.value }))}
+                      className="w-full px-3.5 py-2.5 bg-muted border border-border rounded-xl text-sm font-mono text-foreground"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] uppercase font-black text-muted-foreground">세탁비</label>
+                    <input 
+                      type="number" 
+                      value={newPayslip.laundryDeduction}
+                      onChange={(e) => setNewPayslip(prev => ({ ...prev, laundryDeduction: e.target.value }))}
+                      className="w-full px-3.5 py-2.5 bg-muted border border-border rounded-xl text-sm font-mono text-foreground"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] uppercase font-black text-muted-foreground">반회비</label>
+                    <input 
+                      type="number" 
+                      value={newPayslip.banhoebiDeduction}
+                      onChange={(e) => setNewPayslip(prev => ({ ...prev, banhoebiDeduction: e.target.value }))}
                       className="w-full px-3.5 py-2.5 bg-muted border border-border rounded-xl text-sm font-mono text-foreground"
                     />
                   </div>
@@ -1091,7 +1136,7 @@ const PCAdminPayslip: React.FC = () => {
                   (Number(newPayslip.baseSalary) || 0) +
                   (Number(newPayslip.experienceAllowance) || 0) +
                   (Number(newPayslip.otherAllowance) || 0) +
-                  (Number(newPayslip.annualLeaveAllowance) || 0) +
+                  ((Number(newPayslip.annualLeaveAllowance) || 0) >= 1000 ? Number(newPayslip.annualLeaveAllowance) || 0 : 0) +
                   (Number(newPayslip.mealAllowance) || 0) +
                   (Number(newPayslip.extraAllowance) || 0) +
                   customEarnings.reduce((s, x) => s + (Number(x.amount) || 0), 0) +
@@ -1104,6 +1149,7 @@ const PCAdminPayslip: React.FC = () => {
                   (Number(newPayslip.employmentInsurance) || 0) +
                   (Number(newPayslip.mealDeduction) || 0) +
                   (Number(newPayslip.laundryDeduction) || 0) +
+                  (Number(newPayslip.banhoebiDeduction) || 0) +
                   customDeductions.reduce((s, x) => s + (Number(x.amount) || 0), 0) +
                   pendingD;
                 const liveNet = liveEarn - liveDed;
@@ -1215,15 +1261,15 @@ const PCAdminPayslip: React.FC = () => {
                 <h4 className="text-[11px] font-black text-red-500 uppercase tracking-widest pl-1">세금 및 공제 내역 (Deductions)</h4>
                 <div className="bg-muted/10 border border-border/80 rounded-2xl p-4 divide-y divide-border/40">
                   <div className="flex justify-between py-2">
-                    <span className="text-muted-foreground font-semibold">갑근세 (소득세)</span>
+                    <span className="text-muted-foreground font-semibold">소득세</span>
                     <span className="font-mono font-bold text-foreground">{selectedPayslip.incomeTax?.toLocaleString() || 0} 원</span>
                   </div>
                   <div className="flex justify-between py-2">
-                    <span className="text-muted-foreground font-semibold">주민세 (지방소득세)</span>
+                    <span className="text-muted-foreground font-semibold">지방소득세</span>
                     <span className="font-mono font-bold text-foreground">{selectedPayslip.localIncomeTax?.toLocaleString() || 0} 원</span>
                   </div>
                   <div className="flex justify-between py-2">
-                    <span className="text-muted-foreground font-semibold">건강보험료</span>
+                    <span className="text-muted-foreground font-semibold">건강보험</span>
                     <span className="font-mono font-bold text-foreground">{selectedPayslip.healthInsurance?.toLocaleString() || 0} 원</span>
                   </div>
                   <div className="flex justify-between py-2">
@@ -1231,12 +1277,16 @@ const PCAdminPayslip: React.FC = () => {
                     <span className="font-mono font-bold text-foreground">{selectedPayslip.nationalPension?.toLocaleString() || 0} 원</span>
                   </div>
                   <div className="flex justify-between py-2">
-                    <span className="text-muted-foreground font-semibold">고용보험료</span>
+                    <span className="text-muted-foreground font-semibold">고용보험</span>
                     <span className="font-mono font-bold text-foreground">{selectedPayslip.employmentInsurance?.toLocaleString() || 0} 원</span>
                   </div>
                   <div className="flex justify-between py-2">
                     <span className="text-muted-foreground font-semibold">식권대 / 세탁비</span>
                     <span className="font-mono font-bold text-foreground">{((selectedPayslip.mealDeduction || 0) + (selectedPayslip.laundryDeduction || 0)).toLocaleString()} 원</span>
+                  </div>
+                  <div className="flex justify-between py-2">
+                    <span className="text-muted-foreground font-semibold">반회비</span>
+                    <span className="font-mono font-bold text-foreground">{(selectedPayslip.banhoebiDeduction || 0).toLocaleString()} 원</span>
                   </div>
                   {selectedPayslip.customDeductions?.map((item, idx) => (
                     <div key={idx} className="flex justify-between py-2 bg-rose-500/5 px-2 rounded-lg">
@@ -1372,9 +1422,14 @@ const PCAdminPayslip: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-muted-foreground flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                    엑셀 급여대장 표 전체를 드래그 복사(Ctrl+C) 후 아래에 붙여넣기(Ctrl+V) 하세요.
+                    전 사원 급여대장 표 전체를 드래그 복사(Ctrl+C) 후 아래에 붙여넣기(Ctrl+V) 하세요. (대용량 일괄 처리 지원)
                   </span>
                   <div className="flex items-center gap-2">
+                    {pasteText && (
+                      <span className="text-[11px] font-mono text-primary font-bold">
+                        {pasteText.split(/\r?\n/).length.toLocaleString()}줄 · {pasteText.length.toLocaleString()}자
+                      </span>
+                    )}
                     <button
                       onClick={handleInsertSampleBulk}
                       className="px-3 py-1.5 bg-muted hover:bg-muted/80 border border-border rounded-xl text-xs font-bold text-foreground cursor-pointer"
@@ -1398,19 +1453,19 @@ const PCAdminPayslip: React.FC = () => {
                 <textarea
                   value={pasteText}
                   onChange={(e) => setPasteText(e.target.value)}
-                  rows={7}
-                  placeholder={`NO\t성  명\t총\t과세급여액...\n상단 다단 제목 행부터 직원 행까지 통째로 복사해서 붙여넣어 주세요.`}
+                  rows={8}
+                  placeholder={`NO\t성  명\t총\t과세급여액...\n전 사원 상단 다단 제목 행부터 마지막 사원 행까지 통째로 복사해서 붙여넣어 주세요.`}
                   className="w-full bg-background border border-border rounded-2xl p-4 text-xs font-mono text-foreground focus:ring-2 focus:ring-blue-500 outline-none leading-relaxed"
                 />
 
                 <div className="flex justify-end">
                   <button
                     onClick={handleParseBulkText}
-                    disabled={!pasteText.trim()}
+                    disabled={!pasteText.trim() || isParsingBulk}
                     className="px-6 py-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white rounded-2xl font-black text-xs flex items-center gap-2 shadow-lg shadow-blue-600/20 cursor-pointer"
                   >
-                    <UserCheck className="w-4 h-4" />
-                    데이터 분석 및 사번·이름 자동 매칭
+                    {isParsingBulk ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserCheck className="w-4 h-4" />}
+                    {isParsingBulk ? '대용량 데이터 분석 중...' : '데이터 분석 및 사번·이름 자동 매칭'}
                   </button>
                 </div>
               </div>
@@ -1619,7 +1674,9 @@ const PCAdminPayslip: React.FC = () => {
                     className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white rounded-2xl text-xs font-black flex items-center gap-2 shadow-lg shadow-emerald-600/20 cursor-pointer"
                   >
                     {savingBulk ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                    매칭된 {parsedItems.filter((p) => Boolean(p.uid)).length}명 일괄 저장
+                    {savingBulk && bulkSaveProgress
+                      ? `일괄 저장 중 (${bulkSaveProgress.done}/${bulkSaveProgress.total})`
+                      : `매칭된 ${parsedItems.filter((p) => Boolean(p.uid)).length}명 일괄 저장`}
                   </button>
                 </div>
               )}

@@ -8,12 +8,42 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { User, RefreshCw, KeyRound, Lock } from 'lucide-react';
+import { User, RefreshCw, KeyRound, Lock, Smartphone, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { PinKeypad } from '@/components/PinKeypad';
 import { CompanyLogo } from '@/components/CompanyLogo';
 import { cn } from '@/lib/utils';
 import { UserProfile } from '../types';
+import {
+  DeviceIdentity,
+  formatShortDeviceId,
+  getOrCreateDeviceIdentity,
+} from '@/services/deviceService';
+
+const PENDING_DEVICE_BIND_KEY = 'gm_pending_device_bind';
+
+interface PendingDeviceBind {
+  employeeId: string;
+  deviceId: string;
+  deviceName: string;
+  platform: 'android' | 'ios' | 'web';
+  registeredAt: string;
+}
+
+function normalizeBirthDateDigits(value?: string | null): string {
+  return (value || '').trim().replace(/[\.\-\s]/g, '');
+}
+
+function isBirthDateMatch(dbRaw?: string | null, inputRaw?: string | null): boolean {
+  const dbDate = normalizeBirthDateDigits(dbRaw);
+  const inDate = normalizeBirthDateDigits(inputRaw);
+  if (!dbDate || !inDate) return false;
+  return (
+    dbDate === inDate ||
+    (dbDate.length === 8 && dbDate.slice(2) === inDate) ||
+    (inDate.length === 8 && inDate.slice(2) === dbDate)
+  );
+}
 
 export const Login: React.FC = () => {
   const navigate = useNavigate();
@@ -21,13 +51,37 @@ export const Login: React.FC = () => {
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isRememberId, setIsRememberId] = useState(false);
-  
+  const [deviceIdentity, setDeviceIdentity] = useState<DeviceIdentity | null>(null);
+
   const [isForgotPasswordOpen, setIsForgotPasswordOpen] = useState(false);
   const [forgotPasswordForm, setForgotPasswordForm] = useState({
     employeeId: '',
     birthDate: ''
   });
   const [isResetLoading, setIsResetLoading] = useState(false);
+
+  // First-time device registration confirmation state
+  const [pendingRegistrationUser, setPendingRegistrationUser] = useState<{
+    employeeId: string;
+    displayName: string;
+    requiresBirthDate: boolean;
+    dbBirthDate: string;
+  } | null>(null);
+  const [deviceBirthDateInput, setDeviceBirthDateInput] = useState('');
+
+  // Blocked device mismatch alert modal
+  const [deviceBlockedInfo, setDeviceBlockedInfo] = useState<{
+    employeeId: string;
+    displayName: string;
+    registeredDeviceName: string;
+    registeredShortId: string;
+    currentDeviceName: string;
+    currentShortId: string;
+  } | null>(null);
+
+  useEffect(() => {
+    getOrCreateDeviceIdentity().then(setDeviceIdentity).catch(() => {});
+  }, []);
 
   const handleFindPassword = async () => {
     if (!forgotPasswordForm.employeeId || !forgotPasswordForm.birthDate) {
@@ -38,9 +92,7 @@ export const Login: React.FC = () => {
     setIsResetLoading(true);
     try {
       const inputId = forgotPasswordForm.employeeId.trim();
-      const rawDate = forgotPasswordForm.birthDate.trim().replace(/[\.\-\s]/g, ''); // Normalize input date to only numbers
-      
-      console.log(`Starting search for ID: ${inputId}, Normalized Date: ${rawDate}`);
+      const rawDate = normalizeBirthDateDigits(forgotPasswordForm.birthDate);
 
       // Search by ID first (lenient matching)
       const q = query(
@@ -57,15 +109,8 @@ export const Login: React.FC = () => {
 
       const userDoc = snap.docs[0];
       const userData = userDoc.data() as UserProfile;
-      const dbBirthDate = (userData.birthDate || '').trim().replace(/[\.\-\s]/g, '');
-      
-      // Match birthdate formats (YYYYMMDD or YYMMDD)
-      const isMatch = (dbBirthDate === rawDate) || 
-                      (dbBirthDate.length === 8 && dbBirthDate.slice(2) === rawDate) ||
-                      (rawDate.length === 8 && rawDate.slice(2) === dbBirthDate);
 
-      if (!isMatch) {
-        console.log(`Date mismatch: DB(${dbBirthDate}) vs Input(${rawDate})`);
+      if (!isBirthDateMatch(userData.birthDate, rawDate)) {
         toast.error('생년월일이 일치하지 않습니다.');
         return;
       }
@@ -119,7 +164,7 @@ export const Login: React.FC = () => {
     }
   }, []);
 
-  const handleLogin = async (e?: React.FormEvent) => {
+  const handleLogin = async (e?: React.FormEvent, skipDeviceRegisterPrompt = false) => {
     if (e) e.preventDefault();
     if (isLoading) return;
     const id = (isRememberedMode ? (rememberedId || '') : employeeId).trim();
@@ -132,9 +177,10 @@ export const Login: React.FC = () => {
     setIsLoading(true);
     
     try {
+      const currentDevice = deviceIdentity || (await getOrCreateDeviceIdentity());
       const email = id.includes('@') ? id : `${id.toLowerCase()}@shipyard.com`;
       const isMasterAdmin = id.toLowerCase() === 'tjrwnfjqm1@gmail.com' || email.toLowerCase() === 'tjrwnfjqm1@gmail.com';
-      let userData: any = null;
+      let userData: UserProfile | null = null;
       let userDocId: string | null = null;
 
       // 1. Check if the employee is registered in the system (except master admin email)
@@ -170,10 +216,72 @@ export const Login: React.FC = () => {
           setIsLoading(false);
           return;
         }
+
+        // 1-B. Device Match & First-Time Registration Check
+        const isDeviceExempt = userData.deviceLockExempt === true;
+        const registeredDeviceId = (userData.registeredDeviceId || '').trim();
+
+        if (!isDeviceExempt) {
+          if (registeredDeviceId && registeredDeviceId !== currentDevice.deviceId) {
+            setDeviceBlockedInfo({
+              employeeId: userData.employeeId || id,
+              displayName: userData.displayName || id,
+              registeredDeviceName: userData.registeredDeviceName || '기존 등록 기기',
+              registeredShortId: formatShortDeviceId(registeredDeviceId),
+              currentDeviceName: currentDevice.deviceName,
+              currentShortId: formatShortDeviceId(currentDevice.deviceId),
+            });
+            setPassword('');
+            setIsLoading(false);
+            return;
+          }
+
+          // First-time device registration: pre-validate initial password format if no custom PIN, then ask user to confirm & verify birthDate
+          if (!registeredDeviceId && !skipDeviceRegisterPrompt) {
+            const dbEmpIdCheck = userData.employeeId || id;
+            if (userData.hasCustomPin !== true && cleanPassword.toLowerCase() !== dbEmpIdCheck.toLowerCase()) {
+              toast.error('사번 또는 비밀번호가 올바르지 않습니다.');
+              setIsLoading(false);
+              return;
+            }
+            setDeviceBirthDateInput('');
+            setPendingRegistrationUser({
+              employeeId: dbEmpIdCheck,
+              displayName: userData.displayName || dbEmpIdCheck,
+              requiresBirthDate: Boolean(normalizeBirthDateDigits(userData.birthDate)),
+              dbBirthDate: userData.birthDate || '',
+            });
+            setIsLoading(false);
+            return;
+          }
+        }
       }
 
-      // 2. Perform authentication with credentials
+      // 2. Record pending device bind before Auth sign-in so AuthProvider migration uses it cleanly
       const dbEmployeeId = userData ? (userData.employeeId || id) : id;
+      const nowIso = new Date().toISOString();
+      if (!isMasterAdmin && userData && !userData.deviceLockExempt && !userData.registeredDeviceId) {
+        const pendingBind: PendingDeviceBind = {
+          employeeId: dbEmployeeId,
+          deviceId: currentDevice.deviceId,
+          deviceName: currentDevice.deviceName,
+          platform: currentDevice.platform,
+          registeredAt: nowIso,
+        };
+        try {
+          sessionStorage.setItem(PENDING_DEVICE_BIND_KEY, JSON.stringify(pendingBind));
+        } catch {
+          // ignore sessionStorage error
+        }
+      } else {
+        try {
+          sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY);
+        } catch {
+          // ignore
+        }
+      }
+
+      // 3. Perform authentication with credentials
       const hasCustomPin = userData ? userData.hasCustomPin === true : false;
       const targetEmail = isMasterAdmin ? id : `${(dbEmployeeId || '').toLowerCase()}@shipyard.com`;
 
@@ -185,6 +293,7 @@ export const Login: React.FC = () => {
           await signInWithEmailAndPassword(auth, targetEmail, cleanPassword);
           loggedIn = true;
         } catch (err: any) {
+          try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
           // If login fails, check if they entered their employeeId as password
           const isEnteringIdAsPassword = cleanPassword.toLowerCase() === (dbEmployeeId || '').toLowerCase();
           if (isEnteringIdAsPassword) {
@@ -251,12 +360,14 @@ export const Login: React.FC = () => {
                   await createUserWithEmailAndPassword(auth, targetEmail, createPassword);
                   loggedIn = true;
                 } catch (selfHealErr: any) {
+                  try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
                   console.error("Self-healing failed:", selfHealErr);
                   toast.error('비밀번호가 일치하지 않습니다. PIN 번호가 설정되어 있는지 확인해주세요.');
                   setIsLoading(false);
                   return;
                 }
               } else {
+                try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
                 toast.error('로그인에 실패했습니다. 비밀번호를 확인해주세요.');
                 setIsLoading(false);
                 return;
@@ -269,19 +380,41 @@ export const Login: React.FC = () => {
             await signInWithEmailAndPassword(auth, targetEmail, cleanPassword);
             loggedIn = true;
           } catch (err: any) {
+            try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
             toast.error('사번 또는 비밀번호가 올바르지 않습니다.');
             setIsLoading(false);
             return;
           }
         }
       }
-      
+
+      // 4. Persist device registration / login device info if direct UID doc exists
+      const signedUid = auth.currentUser?.uid;
+      if (loggedIn && signedUid) {
+        const targetUid = userDocId === signedUid ? signedUid : signedUid;
+        const devicePayload: Record<string, any> = {
+          lastLoginDeviceId: currentDevice.deviceId,
+          lastLoginDeviceName: currentDevice.deviceName,
+          lastLoginAt: nowIso,
+          updatedAt: nowIso,
+        };
+        if (!isMasterAdmin && userData && !userData.deviceLockExempt && !userData.registeredDeviceId) {
+          devicePayload.registeredDeviceId = currentDevice.deviceId;
+          devicePayload.registeredDeviceName = currentDevice.deviceName;
+          devicePayload.registeredDevicePlatform = currentDevice.platform;
+          devicePayload.deviceRegisteredAt = nowIso;
+        }
+        await updateDoc(doc(db, 'users', targetUid), devicePayload).catch(() => {
+          // If doc is still migrating from manual_..., AuthProvider handles pending_device_bind
+        });
+      }
+
+      setPendingRegistrationUser(null);
+
       if (isRememberId) {
         localStorage.setItem('remembered_employeeId', id);
-        if (userData) {
-          if (userData.displayName) {
-            localStorage.setItem('remembered_displayName', userData.displayName);
-          }
+        if (userData?.displayName) {
+          localStorage.setItem('remembered_displayName', userData.displayName);
         }
         localStorage.setItem('save_employee_id', 'true');
       } else {
@@ -289,13 +422,33 @@ export const Login: React.FC = () => {
         localStorage.removeItem('remembered_displayName');
         localStorage.setItem('save_employee_id', 'false');
       }
-      toast.success('로그인되었습니다.');
+      toast.success(
+        userData && !userData.registeredDeviceId && !userData.deviceLockExempt && !isMasterAdmin
+          ? `기기 등록 및 로그인 완료 (${currentDevice.deviceName})`
+          : '로그인되었습니다.'
+      );
       navigate('/');
     } catch (e: any) { 
+      try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
       toast.error('로그인 실패: 사번과 비밀번호를 확인해주세요.'); 
     } finally { 
       setIsLoading(false); 
     }
+  };
+
+  const handleConfirmDeviceRegistration = async () => {
+    if (!pendingRegistrationUser) return;
+    if (pendingRegistrationUser.requiresBirthDate) {
+      if (!deviceBirthDateInput.trim()) {
+        toast.error('본인 확인을 위해 생년월일을 입력해주세요.');
+        return;
+      }
+      if (!isBirthDateMatch(pendingRegistrationUser.dbBirthDate, deviceBirthDateInput)) {
+        toast.error('생년월일이 일치하지 않습니다. 인사팀에 등록된 생년월일을 확인해주세요.');
+        return;
+      }
+    }
+    await handleLogin(undefined, true);
   };
 
   const handlePinInput = (digit: string) => {
@@ -307,7 +460,7 @@ export const Login: React.FC = () => {
 
   // Handle PIN auto-login only for 6 digit PINs if in remembered mode
   useEffect(() => {
-    if (isRememberedMode && password.length === 6) {
+    if (isRememberedMode && password.length === 6 && !pendingRegistrationUser && !deviceBlockedInfo) {
       handleLogin();
     }
   }, [password, isRememberedMode]);
@@ -372,13 +525,13 @@ export const Login: React.FC = () => {
                   <button type="button" className="text-xs font-black text-primary hover:underline">비밀번호 찾기</button>
                 }
               />
-              <DialogContent className="bg-card border-none rounded-[2rem] shadow-2xl max-w-sm w-[90%] p-8 overflow-hidden text-white">
+              <DialogContent className="bg-card border-none rounded-[2rem] shadow-2xl max-w-sm w-[90%] p-8 overflow-hidden text-foreground">
                 <DialogHeader className="items-center text-center space-y-4">
                   <div className="w-16 h-16 bg-primary/10 rounded-2xl flex items-center justify-center">
                     <KeyRound className="w-8 h-8 text-primary" />
                   </div>
                   <div className="space-y-1">
-                    <DialogTitle className="text-xl font-black text-white tracking-tighter">비밀번호 찾기</DialogTitle>
+                    <DialogTitle className="text-xl font-black tracking-tighter">비밀번호 찾기</DialogTitle>
                     <DialogDescription className="text-muted-foreground font-bold text-xs text-center">
                       사번과 생년월일을 입력하시면<br />비밀번호가 사번으로 초기화됩니다.
                     </DialogDescription>
@@ -387,22 +540,22 @@ export const Login: React.FC = () => {
                 
                 <div className="space-y-4 py-6">
                   <div className="space-y-2">
-                    <Label className="text-[10px] font-black text-white/30 uppercase tracking-widest ml-1">사원번호</Label>
+                    <Label className="text-[10px] font-black text-muted-foreground uppercase tracking-widest ml-1">사원번호</Label>
                     <Input 
                       placeholder="사번 입력 (예: X22222)"
                       value={forgotPasswordForm.employeeId}
                       onChange={e => setForgotPasswordForm(prev => ({...prev, employeeId: e.target.value}))}
-                      className="h-14 bg-white/5 border-white/5 rounded-xl font-bold text-white placeholder:text-white/20"
+                      className="h-14 bg-muted border-border rounded-xl font-bold"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label className="text-[10px] font-black text-white/30 uppercase tracking-widest ml-1">생년월일</Label>
+                    <Label className="text-[10px] font-black text-muted-foreground uppercase tracking-widest ml-1">생년월일</Label>
                     <Input 
                       type="text"
                       placeholder="예: 1986.03.30 또는 860330"
                       value={forgotPasswordForm.birthDate}
                       onChange={e => setForgotPasswordForm(prev => ({...prev, birthDate: e.target.value}))}
-                      className="h-14 bg-white/5 border-white/5 rounded-xl font-bold text-white placeholder:text-white/20"
+                      className="h-14 bg-muted border-border rounded-xl font-bold"
                     />
                   </div>
                 </div>
@@ -443,7 +596,7 @@ export const Login: React.FC = () => {
               onClick={() => {
                 setIsRememberedMode(false);
                 setPassword('');
-                setEmployeeId(''); // Also clear employeeId when switching
+                setEmployeeId('');
               }} 
               className="text-xs font-black text-foreground/40 uppercase tracking-widest text-center w-full hover:text-foreground transition-colors py-4"
             >
@@ -452,10 +605,153 @@ export const Login: React.FC = () => {
           )}
         </div>
 
-        <div className="pt-6 text-center">
+        <div className="pt-4 text-center space-y-2">
+          {deviceIdentity && (
+            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-card/80 border border-border/60 text-[11px] font-bold text-muted-foreground">
+              <Smartphone className="w-3.5 h-3.5 text-primary" />
+              <span>현재 기기: {deviceIdentity.deviceName}</span>
+              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-muted text-foreground/80">
+                #{formatShortDeviceId(deviceIdentity.deviceId)}
+              </span>
+            </div>
+          )}
           <p className="text-[10px] font-black text-muted-foreground uppercase tracking-widest opacity-60">© 2026 건명기업 HRM</p>
         </div>
       </div>
+
+      {/* First-Time Device Binding Verification Dialog */}
+      <Dialog
+        open={Boolean(pendingRegistrationUser)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPendingRegistrationUser(null);
+            setDeviceBirthDateInput('');
+          }
+        }}
+      >
+        <DialogContent className="bg-card border border-border rounded-[2rem] shadow-2xl max-w-sm w-[92%] p-7 text-foreground">
+          <DialogHeader className="items-center text-center space-y-3">
+            <div className="w-14 h-14 bg-primary/12 rounded-2xl flex items-center justify-center text-primary">
+              <ShieldCheck className="w-7 h-7" />
+            </div>
+            <DialogTitle className="text-lg font-black tracking-tight">
+              전용 로그인 기기 등록
+            </DialogTitle>
+            <DialogDescription className="text-xs font-bold text-muted-foreground leading-relaxed text-center">
+              <strong className="text-foreground">{pendingRegistrationUser?.displayName}</strong>님 계정의 보안을 위해 현재 기기를 전용 로그인 기기로 등록합니다.
+              등록 후에는 다른 기기에서 로그인할 수 없습니다.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4 py-4">
+            <div className="p-3.5 rounded-2xl bg-muted/60 border border-border space-y-1 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground font-bold">등록할 기기</span>
+                <span className="font-black text-foreground">{deviceIdentity?.deviceName || '현재 기기'}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground font-bold">기기 식별코드</span>
+                <span className="font-mono font-black text-primary">
+                  #{formatShortDeviceId(deviceIdentity?.deviceId)}
+                </span>
+              </div>
+            </div>
+
+            {pendingRegistrationUser?.requiresBirthDate && (
+              <div className="space-y-1.5">
+                <Label className="text-[11px] font-black text-muted-foreground ml-1">
+                  본인 확인 · 생년월일 6자리 또는 8자리
+                </Label>
+                <Input
+                  type="text"
+                  inputMode="numeric"
+                  placeholder="예: 860330 또는 19860330"
+                  value={deviceBirthDateInput}
+                  onChange={(e) => setDeviceBirthDateInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleConfirmDeviceRegistration();
+                  }}
+                  className="h-12 bg-muted border-border rounded-xl font-bold text-center text-base"
+                  autoFocus
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="flex gap-2.5">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setPendingRegistrationUser(null);
+                setDeviceBirthDateInput('');
+              }}
+              className="flex-1 h-12 rounded-xl font-black"
+            >
+              취소
+            </Button>
+            <Button
+              type="button"
+              onClick={handleConfirmDeviceRegistration}
+              disabled={isLoading}
+              className="flex-1 h-12 bg-primary text-primary-foreground rounded-xl font-black shadow-lg shadow-primary/20"
+            >
+              {isLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : '등록 후 로그인'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Blocked Non-Registered Device Alert Dialog */}
+      <Dialog
+        open={Boolean(deviceBlockedInfo)}
+        onOpenChange={(open) => {
+          if (!open) setDeviceBlockedInfo(null);
+        }}
+      >
+        <DialogContent className="bg-card border border-rose-500/30 rounded-[2rem] shadow-2xl max-w-sm w-[92%] p-7 text-foreground">
+          <DialogHeader className="items-center text-center space-y-3">
+            <div className="w-14 h-14 bg-rose-500/12 rounded-2xl flex items-center justify-center text-rose-500">
+              <ShieldAlert className="w-7 h-7" />
+            </div>
+            <DialogTitle className="text-lg font-black tracking-tight text-rose-600 dark:text-rose-400">
+              등록된 기기가 아닙니다
+            </DialogTitle>
+            <DialogDescription className="text-xs font-bold text-muted-foreground leading-relaxed text-center">
+              <strong className="text-foreground">{deviceBlockedInfo?.displayName} ({deviceBlockedInfo?.employeeId})</strong> 계정은 다른 기기에 등록되어 있어 로그인할 수 없습니다.
+            </DialogDescription>
+          </DialogHeader>
+
+          {deviceBlockedInfo && (
+            <div className="space-y-2.5 py-3 text-xs">
+              <div className="p-3 rounded-xl bg-muted/60 border border-border flex items-center justify-between">
+                <span className="text-muted-foreground font-bold">등록된 기기</span>
+                <span className="font-black text-foreground">
+                  {deviceBlockedInfo.registeredDeviceName} (#{deviceBlockedInfo.registeredShortId})
+                </span>
+              </div>
+              <div className="p-3 rounded-xl bg-rose-500/5 border border-rose-500/20 flex items-center justify-between">
+                <span className="text-rose-600 dark:text-rose-400 font-bold">현재 접속 기기</span>
+                <span className="font-black text-rose-600 dark:text-rose-400">
+                  {deviceBlockedInfo.currentDeviceName} (#{deviceBlockedInfo.currentShortId})
+                </span>
+              </div>
+              <p className="text-[11px] font-bold text-muted-foreground leading-relaxed px-1 pt-1">
+                휴대폰을 교체하셨거나 새 기기에서 로그인해야 하는 경우 관리자에게 <strong>인사관리 &gt; 기기 초기화</strong>를 요청해 주세요.
+              </p>
+            </div>
+          )}
+
+          <Button
+            type="button"
+            onClick={() => setDeviceBlockedInfo(null)}
+            className="w-full h-12 bg-primary text-primary-foreground rounded-xl font-black"
+          >
+            확인
+          </Button>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };
+

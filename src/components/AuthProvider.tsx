@@ -5,6 +5,28 @@ import { auth, db } from '../firebase';
 import { UserProfile, Role } from '../types';
 import { toast } from 'sonner';
 import { handleFirestoreError, OperationType } from '../lib/errorHandlers';
+import { getOrCreateDeviceIdentity, formatShortDeviceId } from '@/services/deviceService';
+
+const PENDING_DEVICE_BIND_KEY = 'gm_pending_device_bind';
+
+interface PendingDeviceBind {
+  employeeId?: string;
+  deviceId: string;
+  deviceName: string;
+  platform: 'android' | 'ios' | 'web';
+  registeredAt: string;
+}
+
+function readPendingDeviceBind(): PendingDeviceBind | null {
+  try {
+    const raw = sessionStorage.getItem(PENDING_DEVICE_BIND_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingDeviceBind;
+    return parsed?.deviceId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 interface AuthContextType {
   user: User | null;
@@ -52,6 +74,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           const namePrefix = email.split('@')[0] || '';
           const employeeId = namePrefix;
           const usersRef = collection(db, 'users');
+          const pendingBind = readPendingDeviceBind();
 
           // 1. Check direct UID doc first for fast boot; only run migration queries if missing
           try {
@@ -106,6 +129,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 }
 
                 if (bestManualDocId && bestProfileData) {
+                  const nowIso = new Date().toISOString();
+                  const shouldAttachPendingBind =
+                    !bestProfileData.registeredDeviceId &&
+                    bestProfileData.deviceLockExempt !== true &&
+                    pendingBind;
                   const migratedProfile = {
                     ...bestProfileData,
                     uid: firebaseUser.uid,
@@ -113,12 +141,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     employeeId: bestProfileData.employeeId || employeeId,
                     displayName: bestProfileData.displayName || firebaseUser.displayName || employeeId.toUpperCase(),
                     isActive: true,
-                    updatedAt: new Date().toISOString()
+                    ...(shouldAttachPendingBind
+                      ? {
+                          registeredDeviceId: pendingBind!.deviceId,
+                          registeredDeviceName: pendingBind!.deviceName,
+                          registeredDevicePlatform: pendingBind!.platform,
+                          deviceRegisteredAt: pendingBind!.registeredAt || nowIso,
+                          lastLoginDeviceId: pendingBind!.deviceId,
+                          lastLoginDeviceName: pendingBind!.deviceName,
+                          lastLoginAt: nowIso,
+                        }
+                      : {}),
+                    updatedAt: nowIso,
                   };
 
                   await setDoc(doc(db, 'users', firebaseUser.uid), migratedProfile);
                   for (const docId of matchedDocsMap.keys()) {
                     await deleteDoc(doc(db, 'users', docId));
+                  }
+                  if (shouldAttachPendingBind) {
+                    try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
                   }
                   toast.success('기존 등록된 임직원 정보가 온전하게 연동 및 병합되었습니다.');
                 }
@@ -144,10 +186,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                   return;
                 }
 
+                // Device lock enforcement
+                const isCEOEmail = firebaseUser.email?.toLowerCase() === 'tjrwnfjqm1@gmail.com';
+                const isDeviceExempt = isCEOEmail || currentProfile.deviceLockExempt === true;
+                if (!isDeviceExempt) {
+                  const currentDevice = await getOrCreateDeviceIdentity();
+                  const registeredId = (currentProfile.registeredDeviceId || '').trim();
+                  if (registeredId && registeredId !== currentDevice.deviceId) {
+                    try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
+                    await auth.signOut();
+                    setProfile(null);
+                    toast.error(
+                      `등록된 전용 기기(${currentProfile.registeredDeviceName || formatShortDeviceId(registeredId)})가 아닙니다. 관리자에게 기기 초기화를 요청하세요.`
+                    );
+                    return;
+                  }
+                  if (!registeredId) {
+                    const bindInfo = readPendingDeviceBind();
+                    const nowIso = new Date().toISOString();
+                    await updateDoc(doc(db, 'users', firebaseUser.uid), {
+                      registeredDeviceId: currentDevice.deviceId,
+                      registeredDeviceName: currentDevice.deviceName,
+                      registeredDevicePlatform: currentDevice.platform,
+                      deviceRegisteredAt: bindInfo?.registeredAt || nowIso,
+                      lastLoginDeviceId: currentDevice.deviceId,
+                      lastLoginDeviceName: currentDevice.deviceName,
+                      lastLoginAt: nowIso,
+                      updatedAt: nowIso,
+                    }).catch(() => {});
+                    try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
+                  } else {
+                    try { sessionStorage.removeItem(PENDING_DEVICE_BIND_KEY); } catch {}
+                  }
+                }
+
                 setProfile(currentProfile);
                 
                 // CEO Bootstrap logic
-                const isCEOEmail = firebaseUser.email?.toLowerCase() === 'tjrwnfjqm1@gmail.com';
                 const emailPrefix = email.split('@')[0].toLowerCase();
                 const isX66626 = 
                   emailPrefix === 'x66626' ||

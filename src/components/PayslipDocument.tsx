@@ -7,12 +7,23 @@ interface PayslipDocumentProps {
 }
 
 const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktopLayout = false }) => {
-  const formatNumber = (num: number) => (num || 0).toLocaleString();
+  const formatNumber = (num?: number) => (num || 0).toLocaleString();
+  const formatDashNumber = (num?: number) => {
+    const val = Number(num) || 0;
+    return val === 0 ? '-' : val.toLocaleString();
+  };
+  const formatAnnualDays = (num?: number) => {
+    const val = Number(num) || 0;
+    if (val >= 1000) return val.toLocaleString();
+    return Number.isInteger(val) ? val.toFixed(1) : String(val);
+  };
 
   const customEarnings = (payslip.customEarnings || []).filter(item => item.label?.trim());
   const customDeductions = (payslip.customDeductions || []).filter(item => item.label?.trim());
 
-  const desktopSpacerCount = Math.max(2, 10 + customEarnings.length - customDeductions.length);
+  // Left rows (excluding 지급액 bottom bar): 1 (출근일수) + 8 (정취~연장근로) + 3 (시간계/시급/시간급여액) + 5 (경력~기타) + customEarnings.length + 2 (수당급여액/총급여액) = 19 + customEarnings.length
+  // Right rows (excluding 지급액 bottom bar): 1 (공제내역) + 8 (소득세~반회비) + customDeductions.length + spacerCount + 2 (연차기준일/공제액계) = 11 + customDeductions.length + spacerCount
+  const desktopSpacerCount = Math.max(0, 8 + customEarnings.length - customDeductions.length);
 
   const rowHeightClass = forceDesktopLayout ? 'h-[32px]' : 'h-7 sm:h-[32px]';
   const cellBorderClass = 'border border-black';
@@ -40,8 +51,8 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
         <h1
           className={
             forceDesktopLayout
-              ? 'text-4xl font-black underline underline-offset-8 tracking-[0.5em] mb-2'
-              : 'text-lg sm:text-3xl md:text-4xl font-black underline underline-offset-4 sm:underline-offset-8 tracking-[0.12em] sm:tracking-[0.35em] md:tracking-[0.5em] mb-1 sm:mb-2'
+              ? 'text-4xl font-black tracking-[0.25em] mb-2'
+              : 'text-lg sm:text-3xl md:text-4xl font-black tracking-[0.12em] sm:tracking-[0.2em] md:tracking-[0.25em] mb-1 sm:mb-2'
           }
         >
           {yearStr}년 {monthNum}월분 급여 명세서
@@ -53,11 +64,11 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
         <tbody>
           <tr className={forceDesktopLayout ? 'h-12' : 'h-9 sm:h-12'}>
             <td
-              className={`${cellBorderClass} bg-gray-50 w-2/5 text-center font-bold ${
+              className={`${cellBorderClass} bg-gray-50 w-1/2 text-center font-bold ${
                 forceDesktopLayout ? 'text-xl tracking-widest' : 'text-xs sm:text-lg md:text-xl tracking-wider sm:tracking-widest'
               }`}
             >
-              (주) 건 명 기 업
+              (주)건명기업
             </td>
             <td
               className={`${cellBorderClass} bg-gray-100 w-1/5 text-center font-bold ${
@@ -67,7 +78,7 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
               성 명
             </td>
             <td
-              className={`${cellBorderClass} w-2/5 text-center font-bold ${
+              className={`${cellBorderClass} w-[30%] text-center font-bold ${
                 forceDesktopLayout ? 'text-xl' : 'text-sm sm:text-lg md:text-xl'
               }`}
             >
@@ -83,33 +94,29 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
         <div className={forceDesktopLayout ? 'w-1/2' : 'w-full md:w-1/2'}>
           <table className="w-full border-collapse border-t-0">
             <tbody>
-              <tr className={forceDesktopLayout ? 'h-8' : 'h-7 sm:h-8'}>
+              {/* Row 1: 출근일수 */}
+              <tr>
                 <td
-                  className={`${cellBorderClass} bg-gray-200 text-center font-bold ${
-                    forceDesktopLayout ? 'text-sm' : 'text-xs sm:text-sm'
-                  }`}
-                  colSpan={3}
-                >
-                  지 급 내 역
+                  className={`${cellBorderClass} bg-gray-50 ${
+                    forceDesktopLayout ? 'w-10' : 'w-7 sm:w-10'
+                  } ${rowHeightClass}`}
+                />
+                <td className={labelCellClass}>출근일수</td>
+                <td className={dataCellClass}>
+                  {payslip.workDays || 0} 일
                 </td>
               </tr>
 
-              {/* Attendance & Base Salary Breakdown */}
+              {/* Rows 2..9: 과 세 급 여 액 (8 rows) */}
               <tr>
                 <td
-                  rowSpan={12}
+                  rowSpan={8}
                   className={`${cellBorderClass} ${
                     forceDesktopLayout ? 'w-10 text-xs' : 'w-7 sm:w-10 text-[10px] sm:text-xs'
                   } text-center font-bold bg-gray-50 py-2 leading-relaxed`}
                 >
                   과<br />세<br />급<br />여<br />액
                 </td>
-                <td className={labelCellClass}>출근일수</td>
-                <td className={dataCellClass}>
-                  {payslip.workDays && payslip.workDays > 0 ? `${payslip.workDays} 일` : '- 일'}
-                </td>
-              </tr>
-              <tr>
                 <td className={labelCellClass}>정 취</td>
                 <td className={dataCellClass}>{payslip.baseHours || 0} 시간</td>
               </tr>
@@ -122,7 +129,7 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
                 <td className={dataCellClass}>{payslip.paidLeaveHours || 0} 시간</td>
               </tr>
               <tr>
-                <td className={labelCellClass}>훈 련</td>
+                <td className={labelCellClass}>교 육</td>
                 <td className={dataCellClass}>{payslip.trainingHours || 0} 시간</td>
               </tr>
               <tr>
@@ -141,28 +148,30 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
                 <td className={`${labelCellClass} text-red-600`}>연장근로</td>
                 <td className={`${dataCellClass} text-red-600 font-bold`}>{payslip.overtimeHours || 0} 시간</td>
               </tr>
+
+              {/* Rows 10..12: 시간계, 시급, 시간급여액 (가) */}
               <tr className="bg-gray-100 font-bold">
-                <td className={labelCellClass}>시 간 계</td>
+                <td colSpan={2} className={labelCellClass}>시 간 계</td>
                 <td className={dataCellClass}>{payslip.totalHours || 0} 시간</td>
               </tr>
               <tr>
-                <td className={labelCellClass}>시 급</td>
+                <td colSpan={2} className={labelCellClass}>시 급</td>
                 <td className={dataCellClass}>{formatNumber(payslip.hourlyRate)} 원</td>
               </tr>
               <tr className="bg-blue-50/30">
-                <td className={`${labelCellClass} !bg-blue-50/50`}>시간급여액(가)</td>
+                <td colSpan={2} className={`${labelCellClass} !bg-blue-50/50`}>시간급여액 (가)</td>
                 <td className={`${dataCellClass} font-bold`}>{formatNumber(payslip.baseSalary)} 원</td>
               </tr>
 
-              {/* Allowance + Custom Earnings Breakdown */}
+              {/* Rows 13..17: Allowance + Custom Earnings Breakdown */}
               <tr>
                 <td
-                  rowSpan={7 + customEarnings.length}
+                  rowSpan={5 + customEarnings.length}
                   className={`${cellBorderClass} ${
                     forceDesktopLayout ? 'w-10 text-xs' : 'w-7 sm:w-10 text-[10px] sm:text-xs'
                   } text-center font-bold bg-gray-50 py-2 leading-relaxed`}
                 >
-                  수<br />당
+                  수<br /><br />당
                 </td>
                 <td className={labelCellClass}>경 력</td>
                 <td className={dataCellClass}>{formatNumber(payslip.experienceAllowance)} 원</td>
@@ -173,7 +182,7 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
               </tr>
               <tr>
                 <td className={labelCellClass}>년 차</td>
-                <td className={dataCellClass}>{payslip.annualLeaveAllowance || 0} 일</td>
+                <td className={dataCellClass}>{formatAnnualDays(payslip.annualLeaveAllowance)} 일</td>
               </tr>
               <tr>
                 <td className={labelCellClass}>중 식</td>
@@ -191,22 +200,25 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
                 </tr>
               ))}
 
+              {/* Row 18: 수당급여액 (나) */}
               <tr className="bg-gray-100 font-bold">
-                <td className={labelCellClass}>수당급여액(나)</td>
+                <td colSpan={2} className={labelCellClass}>수당급여액 (나)</td>
                 <td className={dataCellClass}>{formatNumber(netAllowanceSubtotal)} 원</td>
               </tr>
-              <tr className={`bg-gray-200 font-bold ${forceDesktopLayout ? 'h-[40px]' : 'h-9 sm:h-[40px]'}`}>
+
+              {/* Row 19: 총급여액 (다) (가+나) */}
+              <tr className={`bg-gray-200 font-bold ${forceDesktopLayout ? 'h-[36px]' : 'h-9 sm:h-[36px]'}`}>
                 <td
+                  colSpan={2}
                   className={`${cellBorderClass} text-center ${
-                    forceDesktopLayout ? 'text-sm' : 'text-xs sm:text-sm'
+                    forceDesktopLayout ? 'text-xs' : 'text-[11px] sm:text-xs'
                   }`}
-                  colSpan={1}
                 >
-                  총급여액 (가+나)
+                  총급여액 (다) (가+나)
                 </td>
                 <td
                   className={`${dataCellClass} ${
-                    forceDesktopLayout ? 'text-lg !h-[40px]' : 'text-sm sm:text-lg !h-9 sm:!h-[40px] font-black'
+                    forceDesktopLayout ? 'text-base !h-[36px]' : 'text-xs sm:text-base !h-9 sm:!h-[36px] font-black'
                   }`}
                 >
                   {formatNumber(payslip.totalEarnings)} 원
@@ -226,10 +238,10 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
             }
           >
             <tbody>
-              <tr className={forceDesktopLayout ? 'h-8' : 'h-7 sm:h-8'}>
+              <tr className={rowHeightClass}>
                 <td
-                  className={`${cellBorderClass} bg-gray-200 text-center font-bold ${
-                    forceDesktopLayout ? 'text-sm' : 'text-xs sm:text-sm'
+                  className={`${cellBorderClass} bg-gray-200 text-center font-bold tracking-[0.25em] ${
+                    forceDesktopLayout ? 'text-xs' : 'text-xs sm:text-xs'
                   }`}
                   colSpan={2}
                 >
@@ -237,11 +249,11 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
                 </td>
               </tr>
               <tr>
-                <td className={labelCellClass}>갑근세</td>
+                <td className={`${labelCellClass} w-[42%]`}>소득세</td>
                 <td className={dataCellClass}>{formatNumber(payslip.incomeTax)} 원</td>
               </tr>
               <tr>
-                <td className={labelCellClass}>주민세</td>
+                <td className={labelCellClass}>지방소득세</td>
                 <td className={dataCellClass}>{formatNumber(payslip.localIncomeTax)} 원</td>
               </tr>
               <tr>
@@ -258,11 +270,15 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
               </tr>
               <tr>
                 <td className={labelCellClass}>식권대</td>
-                <td className={dataCellClass}>{formatNumber(payslip.mealDeduction)} 원</td>
+                <td className={dataCellClass}>{formatDashNumber(payslip.mealDeduction)} 원</td>
               </tr>
               <tr>
                 <td className={labelCellClass}>세탁비</td>
-                <td className={dataCellClass}>{formatNumber(payslip.laundryDeduction)} 원</td>
+                <td className={dataCellClass}>{formatDashNumber(payslip.laundryDeduction)} 원</td>
+              </tr>
+              <tr>
+                <td className={labelCellClass}>반회비</td>
+                <td className={dataCellClass}>{formatDashNumber(payslip.banhoebiDeduction)} 원</td>
               </tr>
 
               {customDeductions.map((extra, idx) => (
@@ -275,8 +291,8 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
               {/* Desktop / Print Spacer Rows to match left Earnings column height */}
               {[...Array(desktopSpacerCount)].map((_, i) => (
                 <tr key={i} className={forceDesktopLayout ? '' : 'hidden md:table-row'}>
-                  <td className={`${labelCellClass} opacity-0`}>-</td>
-                  <td className={`${dataCellClass} opacity-0`}>-</td>
+                  <td className={`${cellBorderClass} bg-white ${rowHeightClass}`}>&nbsp;</td>
+                  <td className={`${cellBorderClass} bg-white ${rowHeightClass}`}>&nbsp;</td>
                 </tr>
               ))}
 
@@ -286,17 +302,17 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
                   {payslip.annualLeaveBaseDate || '-'}
                 </td>
               </tr>
-              <tr className={`bg-gray-200 font-bold ${forceDesktopLayout ? 'h-[40px]' : 'h-9 sm:h-[40px]'}`}>
+              <tr className={`bg-gray-200 font-bold ${forceDesktopLayout ? 'h-[36px]' : 'h-9 sm:h-[36px]'}`}>
                 <td
                   className={`${cellBorderClass} text-center ${
-                    forceDesktopLayout ? 'text-sm' : 'text-xs sm:text-sm'
+                    forceDesktopLayout ? 'text-xs' : 'text-[11px] sm:text-xs'
                   }`}
                 >
                   공제액계 (라)
                 </td>
                 <td
                   className={`${dataCellClass} ${
-                    forceDesktopLayout ? 'text-lg !h-[40px]' : 'text-sm sm:text-lg !h-9 sm:!h-[40px] font-black'
+                    forceDesktopLayout ? 'text-base !h-[36px]' : 'text-xs sm:text-base !h-9 sm:!h-[36px] font-black'
                   }`}
                 >
                   {formatNumber(payslip.totalDeductions)} 원
@@ -307,51 +323,50 @@ const PayslipDocument: React.FC<PayslipDocumentProps> = ({ payslip, forceDesktop
         </div>
       </div>
 
-      {/* Net Pay (The Big One) */}
+      {/* 지급액 (다-라) (Net Pay) */}
       <div
         className={
           forceDesktopLayout
-            ? 'w-full border-2 border-black border-t-0 bg-blue-50 flex items-center justify-between px-10 py-6 h-[80px]'
-            : 'w-full border-2 border-black border-t-0 bg-blue-50 flex items-center justify-between px-4 py-3.5 sm:px-8 sm:py-5 md:px-10 md:py-6 mt-2 md:mt-0'
+            ? 'w-full border border-black border-t-0 bg-blue-50 flex items-center justify-between px-8 py-4 h-[60px]'
+            : 'w-full border border-black border-t-0 bg-blue-50 flex items-center justify-between px-4 py-3 sm:px-8 sm:py-4 mt-2 md:mt-0'
         }
       >
         <div
           className={
             forceDesktopLayout
-              ? 'text-xl font-black tracking-widest text-blue-900'
-              : 'text-xs sm:text-lg md:text-xl font-black tracking-wider sm:tracking-widest text-blue-900'
+              ? 'text-lg font-black tracking-wider text-blue-900'
+              : 'text-xs sm:text-base md:text-lg font-black tracking-wide text-blue-900'
           }
         >
-          실 수 령 액 (다-라)
+          지급액 (다-라)
         </div>
         <div className="flex items-baseline gap-1 sm:gap-2">
           <span
             className={
               forceDesktopLayout
-                ? 'text-4xl font-black font-mono text-blue-900'
-                : 'text-xl sm:text-3xl md:text-4xl font-black font-mono text-blue-900'
+                ? 'text-2xl font-black font-mono text-blue-900'
+                : 'text-lg sm:text-2xl font-black font-mono text-blue-900'
             }
           >
             {formatNumber(payslip.netPay)}
           </span>
-          <span className={forceDesktopLayout ? 'text-xl font-bold text-blue-900' : 'text-sm sm:text-xl font-bold text-blue-900'}>
+          <span className={forceDesktopLayout ? 'text-lg font-bold text-blue-900' : 'text-sm sm:text-lg font-bold text-blue-900'}>
             원
           </span>
         </div>
       </div>
 
       {/* Message */}
-      <div className={forceDesktopLayout ? 'mt-10 text-center' : 'mt-5 sm:mt-8 md:mt-10 text-center'}>
+      <div className={forceDesktopLayout ? 'mt-8 text-center' : 'mt-4 sm:mt-7 text-center'}>
         <p
           className={
             forceDesktopLayout
-              ? 'text-xl font-bold tracking-widest flex items-center justify-center gap-4'
-              : 'text-xs sm:text-lg md:text-xl font-bold tracking-wide sm:tracking-widest flex items-center justify-center gap-2 sm:gap-4'
+              ? 'text-lg font-bold tracking-widest flex items-center justify-center gap-2'
+              : 'text-xs sm:text-base md:text-lg font-bold tracking-wide sm:tracking-widest flex items-center justify-center gap-1.5 sm:gap-2'
           }
         >
-          <span className={forceDesktopLayout ? 'text-2xl' : 'text-base sm:text-2xl'}>♣</span>
+          <span className={forceDesktopLayout ? 'text-xl' : 'text-sm sm:text-xl'}>♣</span>
           귀하의 노고에 진심으로 감사드립니다.
-          <span className={forceDesktopLayout ? 'text-2xl' : 'text-base sm:text-2xl'}>♣</span>
         </p>
       </div>
     </div>

@@ -78,6 +78,11 @@ import {
   getInstalledAppVersion,
   triggerManualUpdateCheck,
 } from '@/services/appUpdateService';
+import {
+  DeviceIdentity,
+  formatShortDeviceId,
+  getOrCreateDeviceIdentity,
+} from '@/services/deviceService';
 
 type MyPageTab = 'WORK_HR' | 'WELFARE' | 'SETTINGS' | 'ADMIN';
 
@@ -113,9 +118,11 @@ export const MyPage: React.FC = () => {
     'Notification' in window ? Notification.permission : 'denied'
   );
   const [appVersionInfo, setAppVersionInfo] = useState<AppVersionInfo | null>(null);
+  const [deviceIdentity, setDeviceIdentity] = useState<DeviceIdentity | null>(null);
 
   React.useEffect(() => {
     getInstalledAppVersion().then(setAppVersionInfo).catch(() => {});
+    getOrCreateDeviceIdentity().then(setDeviceIdentity).catch(() => {});
   }, []);
 
   // Emergency Evacuation State
@@ -1142,6 +1149,48 @@ export const MyPage: React.FC = () => {
                 확인 →
               </span>
             </button>
+
+            {/* Registered Login Device Security Card */}
+            <div className="w-full p-3.5 rounded-2xl border bg-card/90 border-border/70 flex items-center justify-between gap-2.5 shadow-2xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className={cn(
+                  "w-8 h-8 rounded-xl flex items-center justify-center shrink-0",
+                  profile?.deviceLockExempt
+                    ? "bg-blue-500/12 text-blue-600"
+                    : profile?.registeredDeviceId && profile.registeredDeviceId === deviceIdentity?.deviceId
+                      ? "bg-emerald-500/12 text-emerald-600"
+                      : "bg-amber-500/12 text-amber-600"
+                )}>
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-black text-foreground truncate">
+                    전용 로그인 기기 보안
+                  </p>
+                  <p className="text-[10px] font-bold text-muted-foreground truncate mt-0.5">
+                    {profile?.deviceLockExempt
+                      ? `다중 기기 허용 계정 · 현재: ${deviceIdentity?.deviceName || '확인 중'}`
+                      : profile?.registeredDeviceId
+                        ? `${profile.registeredDeviceName || '등록 기기'} (#${formatShortDeviceId(profile.registeredDeviceId)})`
+                        : `현재 기기: ${deviceIdentity?.deviceName || '확인 중'} (#${formatShortDeviceId(deviceIdentity?.deviceId)})`}
+                  </p>
+                </div>
+              </div>
+              <span className={cn(
+                "px-2.5 py-1 rounded-xl font-black text-[10px] shrink-0",
+                profile?.deviceLockExempt
+                  ? "bg-blue-500/10 text-blue-600"
+                  : profile?.registeredDeviceId && profile.registeredDeviceId === deviceIdentity?.deviceId
+                    ? "bg-emerald-500/10 text-emerald-600"
+                    : "bg-muted text-muted-foreground"
+              )}>
+                {profile?.deviceLockExempt
+                  ? '예외 허용'
+                  : profile?.registeredDeviceId && profile.registeredDeviceId === deviceIdentity?.deviceId
+                    ? '인증 일치'
+                    : '미등록'}
+              </span>
+            </div>
 
             {/* Sensor Info */}
             <div className="p-3 rounded-2xl bg-muted/40 border border-border/40 flex items-start gap-2 text-[10px] text-muted-foreground">

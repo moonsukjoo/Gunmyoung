@@ -12,7 +12,11 @@ export interface ParsedPayslipItem extends Partial<Payslip> {
 export const cleanPayslipNumber = (val: unknown): number => {
   if (val === undefined || val === null) return 0;
   if (typeof val === 'number') return Number.isNaN(val) ? 0 : val;
-  const str = String(val).replace(/,/g, '').replace(/₩/g, '').replace(/원/g, '').trim();
+  const str = String(val)
+    .replace(/,/g, '')
+    .replace(/₩/g, '')
+    .replace(/원|시간|일/g, '')
+    .trim();
   if (!str || str === '-' || str === '--') return 0;
   const num = parseFloat(str);
   return Number.isNaN(num) ? 0 : num;
@@ -35,9 +39,16 @@ const isPureNumericToken = (val: unknown): boolean => {
   const s = String(val || '')
     .replace(/,/g, '')
     .replace(/₩/g, '')
-    .replace(/원/g, '')
+    .replace(/원|시간|일/g, '')
     .trim();
   return s !== '' && /^-?\d+(\.\d+)?$/.test(s);
+};
+
+const isDashZeroToken = (val: unknown): boolean => {
+  const s = String(val || '')
+    .replace(/원|시간|일/g, '')
+    .trim();
+  return s === '-' || s === '--';
 };
 
 export const PAYSLIP_FIELD_MAP: Record<string, keyof Payslip | 'rowNo' | 'workDays' | 'subtotalNa'> = {
@@ -121,6 +132,10 @@ export const PAYSLIP_FIELD_MAP: Record<string, keyof Payslip | 'rowNo' | 'workDa
   '추가수당': 'extraAllowance',
   '총급여액': 'totalEarnings',
   '총급여액가나': 'totalEarnings',
+  '총급여액다가나': 'totalEarnings',
+  '다가나': 'totalEarnings',
+  '다가+나': 'totalEarnings',
+  '가+나': 'totalEarnings',
   '총급여액나다': 'totalEarnings',
   '다나+다': 'totalEarnings',
   '다나다': 'totalEarnings',
@@ -146,6 +161,8 @@ export const PAYSLIP_FIELD_MAP: Record<string, keyof Payslip | 'rowNo' | 'workDa
   '식대공제': 'mealDeduction',
   '세탁비': 'laundryDeduction',
   '세탁공제': 'laundryDeduction',
+  '반회비': 'banhoebiDeduction',
+  '조합비': 'banhoebiDeduction',
   '공제액계': 'totalDeductions',
   '공제액계라': 'totalDeductions',
   '공제합계': 'totalDeductions',
@@ -163,10 +180,11 @@ export const PAYSLIP_FIELD_MAP: Record<string, keyof Payslip | 'rowNo' | 'workDa
 type ColumnTarget = keyof Payslip | 'rowNo' | 'workDays' | 'subtotalNa' | null;
 
 const HEADER_MARKER_TOKENS = [
-  '성명', '사번', '사원번호', '과세급여액', '기타급여액', '공제내역',
-  '공제액계', '시간급여', '갑근세', '건강보험', '국민연금', '고용보험',
-  '총급여액', '지급액', '실수령액', '식권대', '세탁비', '기본급',
-  '(가)', '(나)', '(다)', '(라)', '(나+다)', '(다-라)', '나+다', '다-라'
+  '성명', '사번', '사원번호', '출근일수', '과세급여액', '기타급여액', '공제내역',
+  '공제액계', '시간급여', '시간계', '수당급여액', '교육', '소득세', '지방소득세',
+  '갑근세', '주민세', '건강보험', '국민연금', '고용보험', '반회비',
+  '총급여액', '지급액', '실수령액', '식권대', '세탁비', '기본급', '연차기준일',
+  '(가)', '(나)', '(다)', '(라)', '(가+나)', '(나+다)', '(다-라)', '가+나', '나+다', '다-라'
 ];
 
 const isHeaderMarkerRow = (row: string[]): boolean => {
@@ -266,7 +284,14 @@ const resolveMultiRowHorizontalColumns = (
       } else {
         resolved = 'otherHours';
       }
-    } else if (subRawLower.includes('나+다') || fullRawLower.includes('나+다') || subRawLower.includes('나다')) {
+    } else if (
+      fullNorm.includes('총급여액') ||
+      subRawLower.includes('가+나') ||
+      fullRawLower.includes('가+나') ||
+      subRawLower.includes('나+다') ||
+      fullRawLower.includes('나+다') ||
+      subRawLower.includes('나다')
+    ) {
       resolved = 'totalEarnings';
     } else if (subRawLower.includes('다-라') || fullRawLower.includes('다-라') || fullNorm.startsWith('지급액')) {
       resolved = 'netPay';
@@ -274,12 +299,20 @@ const resolveMultiRowHorizontalColumns = (
       resolved = 'totalDeductions';
     } else if (subNorm.includes('시간급여')) {
       resolved = 'baseSalary';
+    } else if (subNorm.includes('수당급여')) {
+      resolved = 'subtotalNa';
     } else if (subNorm.includes('식권')) {
       resolved = 'mealDeduction';
     } else if (subNorm.includes('세탁')) {
       resolved = 'laundryDeduction';
+    } else if (subNorm.includes('반회비') || fullNorm.includes('반회비')) {
+      resolved = 'banhoebiDeduction';
     } else if (subNorm.includes('갑근세') || subNorm.includes('소득세')) {
-      resolved = 'incomeTax';
+      if (subNorm.includes('지방')) {
+        resolved = 'localIncomeTax';
+      } else {
+        resolved = 'incomeTax';
+      }
     } else if (subNorm.includes('주민세') || subNorm.includes('지방소득세')) {
       resolved = 'localIncomeTax';
     } else if (subNorm.includes('건강보험')) {
@@ -404,18 +437,69 @@ export const parsePayslipMatrix = (
     }
   }
 
+  // Pre-build O(1) user lookup maps once for fast large-batch matching
+  const empIdIndex = new Map<string, UserProfile>();
+  const nameIndex = new Map<string, UserProfile[]>();
+  for (const u of allUsers) {
+    const cleanId = cleanPayslipText(u.employeeId || '').toLowerCase();
+    if (cleanId && !empIdIndex.has(cleanId)) {
+      empIdIndex.set(cleanId, u);
+    }
+    const cleanName = cleanPayslipText(u.displayName || '');
+    if (cleanName) {
+      const list = nameIndex.get(cleanName);
+      if (list) list.push(u);
+      else nameIndex.set(cleanName, [u]);
+    }
+  }
+
+  const fastMatchUser = (
+    empId: string,
+    name: string
+  ): { user: UserProfile | null; status: 'MATCHED_EMP_ID' | 'MATCHED_NAME' | 'UNMATCHED'; isDuplicateName?: boolean } => {
+    let cleanId = cleanPayslipText(empId).toLowerCase();
+    let rawNameInput = String(name || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+
+    const parenMatch = rawNameInput.match(/^([^\(\)]+?)\s*\(([^\(\)]+)\)$/);
+    if (parenMatch) {
+      rawNameInput = parenMatch[1].trim();
+      if (!cleanId) {
+        cleanId = cleanPayslipText(parenMatch[2]).toLowerCase();
+      }
+    }
+
+    const cleanName = cleanPayslipText(rawNameInput);
+
+    if (cleanId) {
+      const matched = empIdIndex.get(cleanId);
+      if (matched) return { user: matched, status: 'MATCHED_EMP_ID' };
+    }
+
+    if (cleanName) {
+      const matches = nameIndex.get(cleanName);
+      if (matches && matches.length === 1) {
+        return { user: matches[0], status: 'MATCHED_NAME' };
+      }
+      if (matches && matches.length > 1) {
+        return { user: matches[0], status: 'MATCHED_NAME', isDuplicateName: true };
+      }
+    }
+
+    return { user: null, status: 'UNMATCHED' };
+  };
+
   // 2. Determine Horizontal header boundary (supports 1-row AND multi-row headers!)
   // Find first row that looks like an actual employee data row
   let firstDataRowIdx = -1;
-  const maxHeaderScan = Math.min(10, cleanedRows.length - 1);
+  const maxHeaderScan = Math.min(15, cleanedRows.length - 1);
   for (let r = 1; r <= maxHeaderScan; r++) {
     const row = cleanedRows[r];
     if (isHeaderMarkerRow(row)) {
       continue;
     }
     const pureNums = row.filter(isPureNumericToken).length;
-    // A data row either has >= 2 numeric cells OR has at least 1 numeric cell after a non-numeric name/id cell
-    if (pureNums >= 2) {
+    const dashZeros = row.filter(isDashZeroToken).length;
+    if (pureNums >= 2 || (pureNums >= 1 && pureNums + dashZeros >= 3)) {
       firstDataRowIdx = r;
       break;
     }
@@ -603,8 +687,9 @@ export const parsePayslipMatrix = (
 
     const totalEarnings =
       mapped.totalEarnings ??
-      mapped.subtotalNa ??
-      baseSalary + experienceAllowance + otherAllowance + mealAllowance + extraAllowance + customEarningsSum;
+      (mapped.subtotalNa !== undefined
+        ? baseSalary + mapped.subtotalNa + customEarningsSum
+        : baseSalary + experienceAllowance + otherAllowance + mealAllowance + extraAllowance + customEarningsSum);
 
     const incomeTax = mapped.incomeTax ?? 0;
     const localIncomeTax = mapped.localIncomeTax ?? 0;
@@ -613,6 +698,7 @@ export const parsePayslipMatrix = (
     const employmentInsurance = mapped.employmentInsurance ?? 0;
     const mealDeduction = mapped.mealDeduction ?? 0;
     const laundryDeduction = mapped.laundryDeduction ?? 0;
+    const banhoebiDeduction = mapped.banhoebiDeduction ?? 0;
     const customDeductionsSum = customDeductions.reduce((acc, c) => acc + (c.amount || 0), 0);
 
     const totalDeductions =
@@ -624,6 +710,7 @@ export const parsePayslipMatrix = (
         employmentInsurance +
         mealDeduction +
         laundryDeduction +
+        banhoebiDeduction +
         customDeductionsSum;
 
     const netPay = mapped.netPay ?? totalEarnings - totalDeductions;
@@ -638,10 +725,16 @@ export const parsePayslipMatrix = (
     const overtimeHours = mapped.overtimeHours ?? 0;
     const totalHours =
       mapped.totalHours ??
-      baseHours + weeklyHolidayHours + paidLeaveHours + trainingHours + otherHours;
+      baseHours +
+        weeklyHolidayHours +
+        paidLeaveHours +
+        trainingHours +
+        otherHours +
+        monthlyLeaveHours +
+        holidayWorkHours +
+        overtimeHours;
 
-    const { user: matchedUser, status: matchStatus, isDuplicateName } = matchPayslipUser(
-      allUsers,
+    const { user: matchedUser, status: matchStatus, isDuplicateName } = fastMatchUser(
       rawEmpId,
       rawName
     );
@@ -677,6 +770,7 @@ export const parsePayslipMatrix = (
       employmentInsurance,
       mealDeduction,
       laundryDeduction,
+      banhoebiDeduction,
       customDeductions,
       totalDeductions,
       netPay,
@@ -692,27 +786,53 @@ export const parsePayslipMatrix = (
 };
 
 export const splitPastedSpreadsheetText = (text: string): string[][] => {
-  const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0);
-  return lines.map(line => {
-    if (line.includes('\t')) {
-      return line.split('\t').map(c => c.trim());
-    }
-    // Quote-aware CSV split so numbers like "3,500,000" inside CSV don't break
-    const cells: string[] = [];
-    let current = '';
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        inQuotes = !inQuotes;
-      } else if (ch === ',' && !inQuotes) {
-        cells.push(current.trim());
-        current = '';
+  if (!text || !text.trim()) return [];
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const delimiter = normalized.includes('\t') ? '\t' : ',';
+
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentCell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    const nextCh = normalized[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && nextCh === '"') {
+        currentCell += '"';
+        i++;
+      } else if (ch === '"' && (nextCh === delimiter || nextCh === '\n' || nextCh === undefined)) {
+        inQuotes = false;
       } else {
-        current += ch;
+        currentCell += ch;
       }
+      continue;
     }
-    cells.push(current.trim());
-    return cells;
-  });
+
+    if (ch === '"' && currentCell.trim() === '') {
+      inQuotes = true;
+      currentCell = '';
+    } else if (ch === delimiter) {
+      currentRow.push(currentCell.trim());
+      currentCell = '';
+    } else if (ch === '\n') {
+      currentRow.push(currentCell.trim());
+      if (currentRow.some((c) => c !== '')) {
+        rows.push(currentRow);
+      }
+      currentRow = [];
+      currentCell = '';
+    } else {
+      currentCell += ch;
+    }
+  }
+
+  currentRow.push(currentCell.trim());
+  if (currentRow.some((c) => c !== '')) {
+    rows.push(currentRow);
+  }
+
+  return rows;
 };
