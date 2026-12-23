@@ -390,14 +390,14 @@ export const computeWorkerDwellSummary = (
   let restAreaMinutes = 0;
   let awayMinutes = 0;
 
-  // Sort records by slot order
-  const sorted = [...records].sort((a, b) => a.slotIndex - b.slotIndex);
+  const safeRecords = Array.isArray(records) ? records : [];
+  const sorted = [...safeRecords].sort((a, b) => (a.slotIndex ?? 0) - (b.slotIndex ?? 0));
 
   sorted.forEach(r => {
-    const slotMin = SLOT_MINUTES_MAP[r.slot] || 60;
+    const slotMin = r.stayMinutesInSlot || SLOT_MINUTES_MAP[r.slot] || 60;
     totalShiftMinutes += slotMin;
 
-    const key = r.blockName || r.locationLabel;
+    const key = r.blockName || r.locationLabel || '미분류 구역';
     const isWork = Boolean(r.blockName && r.isAtAssignedJig);
 
     if (!dwellMap[key]) {
@@ -415,7 +415,7 @@ export const computeWorkerDwellSummary = (
   });
 
   const expectedWorkMinutes = 420; // 7 hours standard target
-  const complianceRate = totalShiftMinutes > 0 
+  const complianceRate = totalShiftMinutes > 0
     ? Math.min(100, Math.round((workBlockDwellMinutes / expectedWorkMinutes) * 100))
     : 0;
 
@@ -435,22 +435,22 @@ export const computeWorkerDwellSummary = (
   const slotRecords = sorted.map(r => ({
     slot: r.slot,
     timeLabel: r.slot,
-    locationLabel: r.locationLabel,
-    blockName: r.blockName,
-    status: r.status as 'NORMAL' | 'AWAY' | 'RESTING',
-    mapX: r.mapX,
-    mapY: r.mapY
+    locationLabel: r.locationLabel || '-',
+    ...(r.blockName ? { blockName: r.blockName } : {}),
+    status: (r.status || 'AWAY') as 'NORMAL' | 'AWAY' | 'RESTING',
+    mapX: Number.isFinite(r.mapX) ? r.mapX : 0,
+    mapY: Number.isFinite(r.mapY) ? r.mapY : 0
   }));
 
   return {
     id: `${workerUid}_${date}`,
     date,
     workerUid,
-    workerName,
-    employeeId,
-    teamName,
-    jobRole,
-    assignedJigId,
+    workerName: workerName || '이름없음',
+    employeeId: employeeId || workerUid.slice(0, 6),
+    teamName: teamName || '미지정팀',
+    jobRole: jobRole || '작업자',
+    assignedJigId: assignedJigId || '',
     assignedBlockName,
     totalShiftMinutes,
     workBlockDwellMinutes,
@@ -559,6 +559,7 @@ export const saveFactoryJigsLayout = async (
     }
   }
 
+  invalidateFactoryTrackingCache();
   return finalJigs;
 };
 
@@ -739,8 +740,7 @@ export const computeSingleBlockStats = (jig: FactoryJig, allRecords: FactoryGpsR
   const diffTime = Math.max(1, Math.abs(end.getTime() - start.getTime()));
   const targetDays = jig.targetDays || Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
 
-  const today = new Date();
-  const todayStr = today.toISOString().slice(0, 10);
+  const todayStr = getLocalDateString();
   
   // Elapsed days from start
   let elapsedDays = 1;
@@ -754,7 +754,10 @@ export const computeSingleBlockStats = (jig: FactoryJig, allRecords: FactoryGpsR
   const remainingDays = Math.ceil(remainingDiff / (1000 * 60 * 60 * 24));
 
   // Filter records belonging to this jig
-  const jigRecords = allRecords.filter(r => r.jigId === jig.id || (r.blockName && r.blockName.includes(jig.blockName)));
+  const safeBlockName = jig.blockName || '';
+  const jigRecords = (allRecords || []).filter(
+    r => r.jigId === jig.id || (safeBlockName && r.blockName && r.blockName.includes(safeBlockName))
+  );
 
   // Unique workers count deployed to this block
   const uniqueWorkerSet = new Set<string>();
@@ -831,8 +834,12 @@ export const addDelayLog = async (
 ): Promise<BlockDelayLog> => {
   const recordedAt = new Date().toISOString();
   try {
+    const cleanInput = Object.fromEntries(
+      Object.entries(input).filter(([, v]) => v !== undefined)
+    ) as Omit<BlockDelayLog, 'id' | 'recordedAt'>;
+
     const payload = {
-      ...input,
+      ...cleanInput,
       recordedAt,
       resolved: false
     };
@@ -854,6 +861,7 @@ export const addDelayLog = async (
       { merge: true }
     );
 
+    invalidateFactoryTrackingCache();
     return created;
   } catch (err) {
     console.error('Error adding factory delay log:', err);
@@ -869,9 +877,53 @@ export const resolveDelayLog = async (logId: string, resolvedNote: string): Prom
       resolvedAt: new Date().toISOString(),
       resolvedNote: resolvedNote.trim()
     });
+    invalidateFactoryTrackingCache();
   } catch (err) {
     console.error('Error resolving delay log:', err);
     handleFirestoreError(err, OperationType.UPDATE, `factoryDelayLogs/${logId}`);
+    throw err;
+  }
+};
+
+export const reopenDelayLog = async (logId: string): Promise<void> => {
+  try {
+    await updateDoc(doc(db, 'factoryDelayLogs', logId), {
+      resolved: false,
+      resolvedAt: '',
+      resolvedNote: ''
+    });
+    invalidateFactoryTrackingCache();
+  } catch (err) {
+    console.error('Error reopening delay log:', err);
+    handleFirestoreError(err, OperationType.UPDATE, `factoryDelayLogs/${logId}`);
+    throw err;
+  }
+};
+
+export const deleteDelayLog = async (
+  logId: string,
+  jigId: string,
+  remainingLogsForJig: BlockDelayLog[]
+): Promise<void> => {
+  try {
+    await deleteDoc(doc(db, 'factoryDelayLogs', logId));
+    const latest = remainingLogsForJig
+      .slice()
+      .sort((a, b) => (b.recordedAt || '').localeCompare(a.recordedAt || ''))[0];
+    await setDoc(
+      doc(db, 'factoryJigs', jigId),
+      {
+        latestDelayReason: latest ? latest.reason : '',
+        latestDelayAt: latest ? latest.recordedAt : '',
+        latestDelaySeverity: latest ? latest.severity : 'INFO',
+        delayLogCount: remainingLogsForJig.length
+      },
+      { merge: true }
+    );
+    invalidateFactoryTrackingCache();
+  } catch (err) {
+    console.error('Error deleting delay log:', err);
+    handleFirestoreError(err, OperationType.DELETE, `factoryDelayLogs/${logId}`);
     throw err;
   }
 };
@@ -1702,6 +1754,7 @@ export const applyCalibrationToAllJigs = async (
     );
   }
 
+  invalidateFactoryTrackingCache();
   return { basis, calibratedJigs };
 };
 
@@ -2062,22 +2115,23 @@ export const fetchActiveWorkersRoster = async (): Promise<BlockAssignedWorker[]>
   try {
     const activeUsers = await getCachedActiveUsers();
     const list: BlockAssignedWorker[] = [];
-    activeUsers.forEach(u => {
-      if (u.role === 'CEO' || u.email?.toLowerCase() === 'tjrwnfjqm1@gmail.com') return;
+    (activeUsers || []).forEach(u => {
+      if (!u || u.role === 'CEO' || (u.email || '').toLowerCase() === 'tjrwnfjqm1@gmail.com') return;
       const uid = u.uid;
-      if (!uid || !u.displayName) return;
+      const resolvedName = (u.displayName || (u as { name?: string }).name || u.employeeId || '').trim();
+      if (!uid || !resolvedName) return;
       list.push({
         uid,
-        displayName: u.displayName,
-        employeeId: u.employeeId || uid.slice(0, 6),
-        teamName: u.departmentName || '미지정팀',
-        jobRole: u.jobRole || u.position || '작업자'
+        displayName: resolvedName,
+        employeeId: String(u.employeeId || uid.slice(0, 6)),
+        teamName: String(u.departmentName || '미지정팀'),
+        jobRole: String(u.jobRole || u.position || '작업자')
       });
     });
     return list.sort((a, b) => {
-      const teamCmp = a.teamName.localeCompare(b.teamName, 'ko');
+      const teamCmp = (a.teamName || '').localeCompare(b.teamName || '', 'ko');
       if (teamCmp !== 0) return teamCmp;
-      return a.displayName.localeCompare(b.displayName, 'ko');
+      return (a.displayName || '').localeCompare(b.displayName || '', 'ko');
     });
   } catch (err) {
     console.error('Error fetching active workers roster:', err);
@@ -2092,7 +2146,34 @@ export const fetchBlockAssignmentsByDate = async (date: string): Promise<Factory
       where('date', '==', date)
     );
     const snap = await getDocs(q);
-    return snap.docs.map(d => ({ id: d.id, ...d.data() } as FactoryBlockAssignment));
+    return snap.docs.map(d => {
+      const data = d.data() as Partial<FactoryBlockAssignment>;
+      const safeWorkers = Array.isArray(data.workers)
+        ? data.workers
+            .filter(w => w && w.uid)
+            .map(w => ({
+              uid: String(w.uid),
+              displayName: String(w.displayName || '이름없음'),
+              employeeId: String(w.employeeId || ''),
+              teamName: String(w.teamName || '미지정팀'),
+              jobRole: String(w.jobRole || '작업자')
+            }))
+        : [];
+      return {
+        id: d.id,
+        date: String(data.date || date),
+        jigId: String(data.jigId || ''),
+        jigName: String(data.jigName || ''),
+        blockName: String(data.blockName || ''),
+        workers: safeWorkers,
+        workerUids: Array.isArray(data.workerUids) && data.workerUids.length > 0
+          ? data.workerUids
+          : safeWorkers.map(w => w.uid),
+        updatedAt: String(data.updatedAt || ''),
+        updatedByUid: String(data.updatedByUid || ''),
+        updatedByName: String(data.updatedByName || '')
+      } as FactoryBlockAssignment;
+    });
   } catch (err) {
     console.error('Error fetching block assignments:', err);
     return [];
@@ -2105,21 +2186,29 @@ export const saveBlockAssignment = async (
   const id = assignment.id || `${assignment.date}_${assignment.jigId}`;
   const updatedAt = new Date().toISOString();
   const dedupMap = new Map<string, BlockAssignedWorker>();
-  assignment.workers.forEach(w => {
-    if (w && w.uid) dedupMap.set(w.uid, w);
+  (assignment.workers || []).forEach(w => {
+    if (w && w.uid) {
+      dedupMap.set(String(w.uid), {
+        uid: String(w.uid),
+        displayName: String(w.displayName || '이름없음'),
+        employeeId: String(w.employeeId || ''),
+        teamName: String(w.teamName || '미지정팀'),
+        jobRole: String(w.jobRole || '작업자')
+      });
+    }
   });
   const workers = Array.from(dedupMap.values());
   const payload: FactoryBlockAssignment = {
     id,
-    date: assignment.date,
-    jigId: assignment.jigId,
-    jigName: assignment.jigName,
-    blockName: assignment.blockName,
+    date: String(assignment.date),
+    jigId: String(assignment.jigId),
+    jigName: String(assignment.jigName || ''),
+    blockName: String(assignment.blockName || ''),
     workers,
     workerUids: workers.map(w => w.uid),
     updatedAt,
-    updatedByUid: assignment.updatedByUid,
-    updatedByName: assignment.updatedByName || '대표이사'
+    updatedByUid: String(assignment.updatedByUid || ''),
+    updatedByName: String(assignment.updatedByName || '대표이사')
   };
 
   try {
@@ -2166,14 +2255,14 @@ export const copyPreviousBlockAssignments = async (
 
     const allPast = snap.docs
       .map(d => ({ id: d.id, ...d.data() } as FactoryBlockAssignment))
-      .filter(a => (a.workers?.length || 0) > 0);
+      .filter(a => Array.isArray(a.workers) && a.workers.length > 0 && Boolean(a.date));
 
     if (allPast.length === 0) {
       return { sourceDate: null, assignments: [] };
     }
 
     const latestDate = allPast.reduce(
-      (maxD, cur) => (cur.date > maxD ? cur.date : maxD),
+      (maxD, cur) => ((cur.date || '') > maxD ? cur.date : maxD),
       allPast[0].date
     );
 
@@ -2182,13 +2271,14 @@ export const copyPreviousBlockAssignments = async (
 
     for (const src of sourceList) {
       const matchedJig = jigs.find(j => j.id === src.jigId);
+      const safeWorkers = (src.workers || []).filter(w => w && w.uid);
       const saved = await saveBlockAssignment({
         date: targetDate,
         jigId: src.jigId,
         jigName: matchedJig?.jigName || src.jigName,
         blockName: matchedJig?.blockName || src.blockName,
-        workers: src.workers,
-        workerUids: src.workers.map(w => w.uid),
+        workers: safeWorkers,
+        workerUids: safeWorkers.map(w => w.uid),
         updatedByUid: editor.uid,
         updatedByName: editor.name
       });
@@ -2213,7 +2303,7 @@ export const reconcileRecordsWithAssignedJig = (
   workerRecords: FactoryGpsRecord[],
   assignedJigId: string
 ): FactoryGpsRecord[] => {
-  return workerRecords.map(r => {
+  return (workerRecords || []).map(r => {
     if (r.locationType === 'JIG') {
       const atAssigned = r.jigId === assignedJigId;
       return {
@@ -2234,8 +2324,16 @@ export const fetchWorkerHistoryBundle = async (
   records: FactoryGpsRecord[];
   summaries: WorkerDwellSummary[];
   recentDates: string[];
+  error?: string;
 }> => {
-  const anchor = new Date(`${anchorDate}T00:00:00`);
+  if (!workerUid) {
+    return { records: [], summaries: [], recentDates: [] };
+  }
+  const safeAnchor = /^\d{4}-\d{2}-\d{2}$/.test(anchorDate || '') ? anchorDate : getLocalDateString();
+  const anchor = new Date(`${safeAnchor}T00:00:00`);
+  if (Number.isNaN(anchor.getTime())) {
+    return { records: [], summaries: [], recentDates: [], error: '기준 날짜 형식이 올바르지 않습니다.' };
+  }
   const minDate = new Date(anchor);
   minDate.setDate(anchor.getDate() - Math.max(1, days - 1));
   const minDateStr = getLocalDateString(minDate);
@@ -2248,20 +2346,28 @@ export const fetchWorkerHistoryBundle = async (
 
     const records = recSnap.docs
       .map(d => ({ id: d.id, ...d.data() } as FactoryGpsRecord))
-      .filter(r => r.date >= minDateStr && r.date <= anchorDate)
+      .filter(r => typeof r.date === 'string' && r.date >= minDateStr && r.date <= safeAnchor)
       .sort((a, b) => {
-        if (a.date !== b.date) return b.date.localeCompare(a.date);
-        return a.slotIndex - b.slotIndex;
+        if (a.date !== b.date) return (b.date || '').localeCompare(a.date || '');
+        return (a.slotIndex ?? 0) - (b.slotIndex ?? 0);
       });
 
     const summaries = sumSnap.docs
-      .map(d => ({ id: d.id, ...d.data() } as WorkerDwellSummary))
-      .filter(s => s.date >= minDateStr && s.date <= anchorDate)
-      .sort((a, b) => b.date.localeCompare(a.date));
+      .map(d => {
+        const raw = d.data() as Partial<WorkerDwellSummary>;
+        return {
+          ...raw,
+          id: d.id,
+          dwellDetails: Array.isArray(raw.dwellDetails) ? raw.dwellDetails : [],
+          slotRecords: Array.isArray(raw.slotRecords) ? raw.slotRecords : []
+        } as WorkerDwellSummary;
+      })
+      .filter(s => typeof s.date === 'string' && s.date >= minDateStr && s.date <= safeAnchor)
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 
     const dateSet = new Set<string>();
-    records.forEach(r => dateSet.add(r.date));
-    summaries.forEach(s => dateSet.add(s.date));
+    records.forEach(r => { if (r.date) dateSet.add(r.date); });
+    summaries.forEach(s => { if (s.date) dateSet.add(s.date); });
 
     return {
       records,
@@ -2270,6 +2376,11 @@ export const fetchWorkerHistoryBundle = async (
     };
   } catch (err) {
     console.error('Error fetching individual worker history:', err);
-    return { records: [], summaries: [], recentDates: [] };
+    return {
+      records: [],
+      summaries: [],
+      recentDates: [],
+      error: err instanceof Error ? err.message : '이력 조회 중 오류가 발생했습니다.'
+    };
   }
 };

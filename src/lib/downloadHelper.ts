@@ -209,7 +209,7 @@ export const downloadFile = async (
         </div>
         
         <!-- Document Metadata Info -->
-        <div class="bg-zinc-900/60 rounded-2xl border border-zinc-850 p-3.5 mb-4 flex items-center gap-3">
+        <div class="bg-zinc-900/60 rounded-2xl border border-zinc-800 p-3.5 mb-4 flex items-center gap-3">
           <div class="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${isPdf ? 'bg-rose-500/10 text-rose-400' : 'bg-emerald-500/10 text-emerald-400'}">
             ${isPdf 
               ? `<svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-2-2a1 1 0 00-.707-.293H7a2 2 0 00-2 2V19a2 2 0 002 2z" /></svg>`

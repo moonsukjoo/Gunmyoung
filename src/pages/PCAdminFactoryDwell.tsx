@@ -27,10 +27,13 @@ import {
   fetchDelayLogs,
   addDelayLog,
   resolveDelayLog,
+  reopenDelayLog,
+  deleteDelayLog,
   computeZoneDwellHeatmap,
   TWO_HOUR_WINDOWS,
   getWindowForSlot,
   getHeatmapColors,
+  getLocalDateString,
   fetchFactoryCalibration,
   reconcileJigsWithCalibration,
   fetchActiveWorkersRoster,
@@ -80,14 +83,60 @@ import {
   UserCheck,
   Eye,
   Move,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Trash2,
+  RotateCcw
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
-import { motion, AnimatePresence } from 'motion/react';
-import html2canvas from 'html2canvas';
-import jsPDF from 'jspdf';
-import { downloadFile } from '@/lib/downloadHelper';
+import {
+  exportFactoryA3ReportPDF,
+  exportDwellSummariesExcel,
+  exportBlockScheduleExcel,
+  exportDelayLogsExcel
+} from '@/lib/factoryReportExporter';
+
+class FactorySectionErrorBoundary extends React.Component<
+  { sectionKey: string; children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { sectionKey: string; children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || '알 수 없는 화면 오류' };
+  }
+
+  componentDidUpdate(prevProps: { sectionKey: string }) {
+    if (prevProps.sectionKey !== this.props.sectionKey && this.state.hasError) {
+      this.setState({ hasError: false, message: '' });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="bg-card border border-rose-500/40 rounded-3xl p-8 text-center space-y-3">
+          <AlertTriangle className="w-8 h-8 text-rose-500 mx-auto" />
+          <h3 className="text-base font-black text-foreground">이 하위 화면을 표시하는 중 오류가 발생했습니다</h3>
+          <p className="text-xs text-muted-foreground font-bold">{this.state.message}</p>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => this.setState({ hasError: false, message: '' })}
+            className="rounded-xl text-xs font-black gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>화면 다시 불러오기</span>
+          </Button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export type FactoryDwellTab =
   | 'BLUEPRINT'
@@ -121,7 +170,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
   const isCEO = profile?.role === 'CEO' || profile?.email?.toLowerCase() === 'tjrwnfjqm1@gmail.com';
 
   const workspaceTab = resolveFactoryDwellTab(searchParams.get('tab'));
-  const [selectedDate, setSelectedDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [selectedDate, setSelectedDate] = useState<string>(getLocalDateString());
   const [selectedSlot, setSelectedSlot] = useState<TrackingSlotTime>('08:20');
   const [jigs, setJigs] = useState<FactoryJig[]>(DEFAULT_FACTORY_JIGS);
   const [records, setRecords] = useState<FactoryGpsRecord[]>([]);
@@ -133,10 +182,14 @@ export const PCAdminFactoryDwell: React.FC = () => {
   const [checklistJigId, setChecklistJigId] = useState<string>('jig-01');
   const [isSavingAssignment, setIsSavingAssignment] = useState(false);
   const [isCopyingPrevious, setIsCopyingPrevious] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [loading, setLoading] = useState(true);
   const [isSeeding, setIsSeeding] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTeamFilter, setSelectedTeamFilter] = useState<string>('ALL');
+  const [dwellVerdictFilter, setDwellVerdictFilter] = useState<'ALL' | 'EXCELLENT' | 'NORMAL' | 'WARNING' | 'CRITICAL_AWAY'>('ALL');
+  const [dwellSortBy, setDwellSortBy] = useState<'COMPLIANCE_ASC' | 'COMPLIANCE_DESC' | 'DWELL_DESC' | 'AWAY_DESC' | 'NAME_ASC'>('COMPLIANCE_ASC');
+  const [includeAssignedWithoutGps, setIncludeAssignedWithoutGps] = useState(true);
   const [delayFilterJigId, setDelayFilterJigId] = useState<string>('ALL');
   const [isEditingLayout, setIsEditingLayout] = useState(false);
   
@@ -172,10 +225,26 @@ export const PCAdminFactoryDwell: React.FC = () => {
   // Worker UID -> daily block assignment lookup for selectedDate
   const assignedJigByWorkerUid = useMemo(() => {
     const map = new Map<string, { jigId: string; jigName: string; blockName: string }>();
-    assignments.forEach(a => {
+    (assignments || []).forEach(a => {
+      const info = { jigId: a.jigId, jigName: a.jigName || '', blockName: a.blockName || '' };
       (a.workers || []).forEach(w => {
-        map.set(w.uid, { jigId: a.jigId, jigName: a.jigName, blockName: a.blockName });
+        if (w?.uid) map.set(w.uid, info);
       });
+      (a.workerUids || []).forEach(uid => {
+        if (uid && !map.has(uid)) map.set(uid, info);
+      });
+    });
+    return map;
+  }, [assignments]);
+
+  // Assigned headcount per JIG from daily checklist
+  const assignedCountByJig = useMemo(() => {
+    const map: Record<string, number> = {};
+    (assignments || []).forEach(a => {
+      const uidSet = new Set<string>();
+      (a.workers || []).forEach(w => { if (w?.uid) uidSet.add(w.uid); });
+      (a.workerUids || []).forEach(uid => { if (uid) uidSet.add(uid); });
+      map[a.jigId] = uidSet.size;
     });
     return map;
   }, [assignments]);
@@ -183,15 +252,23 @@ export const PCAdminFactoryDwell: React.FC = () => {
   // Unified roster combining real registered workers + any detected/assigned/simulated workers
   const mergedRosterWorkers = useMemo(() => {
     const map = new Map<string, BlockAssignedWorker>();
-    activeRoster.forEach(w => map.set(w.uid, w));
-    assignments.forEach(a => {
-      (a.workers || []).forEach(w => {
-        if (!map.has(w.uid)) map.set(w.uid, w);
-      });
-    });
-    dwellSummaries.forEach(s => {
-      if (!map.has(s.workerUid)) {
-        map.set(s.workerUid, {
+    const put = (w: Partial<BlockAssignedWorker> & { uid?: string }) => {
+      if (!w?.uid) return;
+      if (!map.has(w.uid)) {
+        map.set(w.uid, {
+          uid: String(w.uid),
+          displayName: String(w.displayName || '이름없음'),
+          employeeId: String(w.employeeId || ''),
+          teamName: String(w.teamName || '미지정팀'),
+          jobRole: String(w.jobRole || '작업자')
+        });
+      }
+    };
+    (activeRoster || []).forEach(w => put(w));
+    (assignments || []).forEach(a => (a.workers || []).forEach(w => put(w)));
+    (dwellSummaries || []).forEach(s => {
+      if (s?.workerUid) {
+        put({
           uid: s.workerUid,
           displayName: s.workerName,
           employeeId: s.employeeId,
@@ -200,9 +277,9 @@ export const PCAdminFactoryDwell: React.FC = () => {
         });
       }
     });
-    records.forEach(r => {
-      if (!map.has(r.workerUid)) {
-        map.set(r.workerUid, {
+    (records || []).forEach(r => {
+      if (r?.workerUid) {
+        put({
           uid: r.workerUid,
           displayName: r.workerName,
           employeeId: r.employeeId,
@@ -212,9 +289,9 @@ export const PCAdminFactoryDwell: React.FC = () => {
       }
     });
     return Array.from(map.values()).sort((a, b) => {
-      const tCmp = a.teamName.localeCompare(b.teamName, 'ko');
+      const tCmp = (a.teamName || '').localeCompare(b.teamName || '', 'ko');
       if (tCmp !== 0) return tCmp;
-      return a.displayName.localeCompare(b.displayName, 'ko');
+      return (a.displayName || '').localeCompare(b.displayName || '', 'ko');
     });
   }, [activeRoster, assignments, dwellSummaries, records]);
 
@@ -414,8 +491,11 @@ export const PCAdminFactoryDwell: React.FC = () => {
       if (assign) {
         // Remove from any previous block on selectedDate first so assignment is unambiguous
         for (const existing of assignments) {
-          if (existing.jigId !== targetJig.id && existing.workerUids?.includes(worker.uid)) {
-            const nextWorkers = (existing.workers || []).filter(w => w.uid !== worker.uid);
+          const isInExisting =
+            existing.workerUids?.includes(worker.uid) ||
+            (existing.workers || []).some(w => w?.uid === worker.uid);
+          if (existing.jigId !== targetJig.id && isInExisting) {
+            const nextWorkers = (existing.workers || []).filter(w => w?.uid && w.uid !== worker.uid);
             const savedOld = await saveBlockAssignment({
               date: selectedDate,
               jigId: existing.jigId,
@@ -431,7 +511,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
         }
 
         const currentTarget = updatedMap.get(targetJig.id);
-        const currentWorkers = currentTarget?.workers || [];
+        const currentWorkers = (currentTarget?.workers || []).filter(w => Boolean(w?.uid));
         const nextWorkers = currentWorkers.some(w => w.uid === worker.uid)
           ? currentWorkers
           : [...currentWorkers, worker];
@@ -448,10 +528,10 @@ export const PCAdminFactoryDwell: React.FC = () => {
         });
         updatedMap.set(targetJig.id, savedTarget);
         await syncWorkerAssignedJigIfToday(worker.uid, targetJig.id, selectedDate);
-        toast.success(`${worker.displayName} → [${targetJig.blockName}] 투입 체크 완료`);
+        toast.success(`${worker.displayName || '작업자'} → [${targetJig.blockName}] 투입 체크 완료`);
       } else {
         const currentTarget = updatedMap.get(targetJig.id);
-        const nextWorkers = (currentTarget?.workers || []).filter(w => w.uid !== worker.uid);
+        const nextWorkers = (currentTarget?.workers || []).filter(w => w?.uid && w.uid !== worker.uid);
         const savedTarget = await saveBlockAssignment({
           date: selectedDate,
           jigId: targetJig.id,
@@ -464,23 +544,35 @@ export const PCAdminFactoryDwell: React.FC = () => {
         });
         updatedMap.set(targetJig.id, savedTarget);
         await syncWorkerAssignedJigIfToday(worker.uid, '', selectedDate);
-        toast.info(`${worker.displayName} → [${targetJig.blockName}] 투입 명단에서 제외됨`);
+        toast.info(`${worker.displayName || '작업자'} → [${targetJig.blockName}] 투입 명단에서 제외됨`);
       }
 
       setAssignments(Array.from(updatedMap.values()));
     } catch (err) {
-      toast.error('블럭 투입 명단 저장 중 오류가 발생했습니다.');
+      console.error('Block assignment toggle error:', err);
+      toast.error(
+        `블럭 투입 명단 저장 중 오류가 발생했습니다.${err instanceof Error && err.message ? ` (${err.message})` : ''}`
+      );
+      await loadData();
     } finally {
       setIsSavingAssignment(false);
     }
   };
 
   const handleRemoveWorkerFromAssignment = async (workerUid: string) => {
-    const existing = assignments.find(a => a.workerUids?.includes(workerUid));
+    const existing = assignments.find(
+      a => a.workerUids?.includes(workerUid) || (a.workers || []).some(w => w?.uid === workerUid)
+    );
     if (!existing) return;
     const jig = jigs.find(j => j.id === existing.jigId);
-    const worker = existing.workers.find(w => w.uid === workerUid);
-    if (jig && worker) {
+    const worker = (existing.workers || []).find(w => w?.uid === workerUid) || {
+      uid: workerUid,
+      displayName: '작업자',
+      employeeId: '',
+      teamName: '미지정팀',
+      jobRole: '작업자'
+    };
+    if (jig) {
       await handleToggleBlockWorker(jig, worker, false);
     }
   };
@@ -611,6 +703,10 @@ export const PCAdminFactoryDwell: React.FC = () => {
 
   const handleSaveJig = async () => {
     if (!editingJig) return;
+    if (editStartDate && editEndDate && editEndDate < editStartDate) {
+      toast.error('공정 마감일은 시작일보다 빠를 수 없습니다.');
+      return;
+    }
     try {
       await updateFactoryJig(editingJig.id, {
         blockName: editBlockName.trim(),
@@ -682,62 +778,128 @@ export const PCAdminFactoryDwell: React.FC = () => {
     }
   };
 
-  // PDF Export for A3 Landscape Report
-  const handleExportA3PDF = async () => {
-    if (workspaceTab !== 'BLUEPRINT') {
-      setWorkspaceTab('BLUEPRINT');
-      await new Promise(resolve => setTimeout(resolve, 180));
-    }
-    const el = printRef.current;
-    if (!el) {
-      toast.error('A3 도면 영역이 준비되지 않았습니다. 잠시 후 다시 시도해주세요.');
-      return;
-    }
-
+  const handleReopenDelay = async (logId: string) => {
     try {
-      toast.loading('A3 가로 규격 공장 체류 감리 보고서 PDF를 생성 중입니다...', { id: 'export-a3' });
-      const canvas = await html2canvas(el, {
-        scale: 2,
-        useCORS: true,
-        backgroundColor: '#0a0f1d'
-      });
-
-      const imgData = canvas.toDataURL('image/jpeg', 0.95);
-      // A3 dimensions: 420mm x 297mm (Landscape)
-      const pdf = new jsPDF('l', 'mm', 'a3');
-      const pdfWidth = 420;
-      const pdfHeight = 297;
-      
-      pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
-      const pdfBlob = pdf.output('blob');
-      const fileName = `중형선7공장_블럭체류감리보고서_${selectedDate}.pdf`;
-
-      toast.dismiss('export-a3');
-      await downloadFile(pdfBlob, fileName, [imgData]);
-      toast.success('A3 보고서가 다운로드되었습니다.');
+      await reopenDelayLog(logId);
+      toast.info('미조치 상태로 되돌렸습니다.');
+      await loadData();
     } catch (err) {
-      console.error(err);
-      toast.dismiss('export-a3');
-      toast.error('PDF 내보내기 중 오류가 발생했습니다.');
+      toast.error('상태 변경 실패');
     }
   };
 
-  // Filtered workers list
-  const filteredSummaries = useMemo(() => {
-    return effectiveDwellSummaries.filter(s => {
-      const matchSearch = 
-        !searchQuery.trim() ||
-        s.workerName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        s.employeeId.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        s.assignedBlockName.toLowerCase().includes(searchQuery.toLowerCase());
-      
-      const matchTeam = 
-        selectedTeamFilter === 'ALL' || 
-        s.teamName.includes(selectedTeamFilter);
+  const handleDeleteDelay = async (log: BlockDelayLog) => {
+    if (!window.confirm(`[${log.blockName}] 지연 기록을 정말 삭제하시겠습니까?`)) return;
+    try {
+      const remainingForJig = delayLogs.filter(l => l.jigId === log.jigId && l.id !== log.id);
+      await deleteDelayLog(log.id, log.jigId, remainingForJig);
+      toast.success('지연 기록이 삭제되었습니다.');
+      await loadData();
+    } catch (err) {
+      toast.error('지연 기록 삭제 실패');
+    }
+  };
 
-      return matchSearch && matchTeam;
+  // Pure HTML5 2D Canvas A3 Landscape PDF Export (works from ANY tab, zero html2canvas / oklch errors)
+  const handleExportA3PDF = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      toast.loading('A3 가로 규격 공식 감리 보고서 PDF(2페이지)를 생성 중입니다...', { id: 'export-a3' });
+      const res = await exportFactoryA3ReportPDF({
+        selectedDate,
+        selectedSlot,
+        jigs,
+        records: effectiveRecords,
+        summaries: effectiveDwellSummaries,
+        delayLogs,
+        calibration,
+        selectedWorkerUid
+      });
+      toast.dismiss('export-a3');
+      toast.success(`A3 가로 보고서(${res.pageCount}페이지)가 생성되었습니다.`);
+    } catch (err) {
+      console.error('A3 PDF export failed:', err);
+      toast.dismiss('export-a3');
+      toast.error(
+        `A3 보고서 PDF 생성에 실패했습니다.${err instanceof Error && err.message ? ` (${err.message})` : ''}`
+      );
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  // Combine dwell summaries with optional checklist-assigned workers lacking GPS records yet
+  const dwellTableBaseList = useMemo(() => {
+    const base: WorkerDwellSummary[] = [...effectiveDwellSummaries];
+    if (includeAssignedWithoutGps) {
+      const existingUids = new Set(base.map(s => s.workerUid));
+      assignedJigByWorkerUid.forEach((assigned, uid) => {
+        if (existingUids.has(uid)) return;
+        const w = mergedRosterWorkers.find(m => m.uid === uid);
+        base.push({
+          id: `${uid}_${selectedDate}_pending`,
+          date: selectedDate,
+          workerUid: uid,
+          workerName: w?.displayName || '이름없음',
+          employeeId: w?.employeeId || '',
+          teamName: w?.teamName || '미지정팀',
+          jobRole: w?.jobRole || '작업자',
+          assignedJigId: assigned.jigId,
+          assignedBlockName: assigned.blockName,
+          totalShiftMinutes: 0,
+          workBlockDwellMinutes: 0,
+          restAreaMinutes: 0,
+          awayMinutes: 0,
+          complianceRate: 0,
+          dwellDetails: [],
+          slotRecords: [],
+          verdict: 'CRITICAL_AWAY',
+          updatedAt: ''
+        });
+      });
+    }
+    return base;
+  }, [effectiveDwellSummaries, includeAssignedWithoutGps, assignedJigByWorkerUid, mergedRosterWorkers, selectedDate]);
+
+  // Filtered & sorted workers list
+  const filteredSummaries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = dwellTableBaseList.filter(s => {
+      const matchSearch =
+        !q ||
+        String(s.workerName || '').toLowerCase().includes(q) ||
+        String(s.employeeId || '').toLowerCase().includes(q) ||
+        String(s.assignedBlockName || '').toLowerCase().includes(q) ||
+        String(s.teamName || '').toLowerCase().includes(q);
+
+      const matchTeam =
+        selectedTeamFilter === 'ALL' ||
+        String(s.teamName || '').includes(selectedTeamFilter);
+
+      const matchVerdict =
+        dwellVerdictFilter === 'ALL' ||
+        s.verdict === dwellVerdictFilter;
+
+      return matchSearch && matchTeam && matchVerdict;
     });
-  }, [effectiveDwellSummaries, searchQuery, selectedTeamFilter]);
+
+    return list.sort((a, b) => {
+      switch (dwellSortBy) {
+        case 'COMPLIANCE_DESC':
+          return (b.complianceRate || 0) - (a.complianceRate || 0);
+        case 'DWELL_DESC':
+          return (b.workBlockDwellMinutes || 0) - (a.workBlockDwellMinutes || 0);
+        case 'AWAY_DESC':
+          return (b.awayMinutes || 0) - (a.awayMinutes || 0);
+        case 'NAME_ASC':
+          return String(a.workerName || '').localeCompare(String(b.workerName || ''), 'ko');
+        case 'COMPLIANCE_ASC':
+        default:
+          return (a.complianceRate || 0) - (b.complianceRate || 0);
+      }
+    });
+  }, [dwellTableBaseList, searchQuery, selectedTeamFilter, dwellVerdictFilter, dwellSortBy]);
 
   // Overall KPI statistics
   const kpis = useMemo(() => {
@@ -909,11 +1071,12 @@ export const PCAdminFactoryDwell: React.FC = () => {
             {/* A3 Landscape PDF Export */}
             <Button
               variant="outline"
+              disabled={isExportingPdf}
               onClick={handleExportA3PDF}
               className="font-black text-xs h-11 px-4 rounded-2xl gap-2 border-border hover:bg-muted cursor-pointer whitespace-nowrap shrink-0"
             >
               <Download className="w-4 h-4 text-emerald-500" />
-              A3 가로 보고서 PDF
+              {isExportingPdf ? 'A3 보고서 생성 중...' : 'A3 가로 보고서 PDF'}
             </Button>
 
             {/* Print Directly */}
@@ -1091,39 +1254,50 @@ export const PCAdminFactoryDwell: React.FC = () => {
 
         {/* Sub-Menu 2: Block-by-Block Daily Checklist */}
         {workspaceTab === 'CHECKLIST' && (
-          <FactoryBlockAssignmentPanel
-            selectedDate={selectedDate}
-            jigs={jigs}
-            assignments={assignments}
-            rosterWorkers={mergedRosterWorkers}
-            records={effectiveRecords}
-            selectedJigId={checklistJigId}
-            onSelectJigId={setChecklistJigId}
-            onToggleWorker={handleToggleBlockWorker}
-            onClearBlock={handleClearBlockAssignment}
-            onCopyPreviousDay={handleCopyPreviousAssignments}
-            onInspectWorker={handleInspectWorker}
-            isSaving={isSavingAssignment}
-            isCopying={isCopyingPrevious}
-            isLight={isLight}
-          />
+          <FactorySectionErrorBoundary sectionKey={`CHECKLIST_${selectedDate}`}>
+            <FactoryBlockAssignmentPanel
+              selectedDate={selectedDate}
+              jigs={jigs}
+              assignments={assignments}
+              rosterWorkers={mergedRosterWorkers}
+              records={effectiveRecords}
+              selectedJigId={checklistJigId}
+              onSelectJigId={setChecklistJigId}
+              onToggleWorker={handleToggleBlockWorker}
+              onClearBlock={handleClearBlockAssignment}
+              onCopyPreviousDay={handleCopyPreviousAssignments}
+              onInspectWorker={handleInspectWorker}
+              isSaving={isSavingAssignment}
+              isCopying={isCopyingPrevious}
+              isLight={isLight}
+            />
+          </FactorySectionErrorBoundary>
         )}
 
         {/* Sub-Menu 4: Individual Worker Dossier */}
         {workspaceTab === 'INDIVIDUAL' && (
-          <FactoryWorkerDetailPanel
-            selectedDate={selectedDate}
-            onChangeDate={setSelectedDate}
-            selectedWorkerUid={selectedWorkerUid}
-            onSelectWorker={setSelectedWorkerUid}
-            workers={inspectableWorkers}
-            jigs={jigs}
-            records={effectiveRecords}
-            onAssignWorkerToJig={(jig, w) => handleToggleBlockWorker(jig, w, true)}
-            onRemoveWorkerFromAssignment={handleRemoveWorkerFromAssignment}
-            onClose={() => setWorkspaceTab('BLUEPRINT')}
-            isLight={isLight}
-          />
+          <FactorySectionErrorBoundary sectionKey={`INDIVIDUAL_${selectedDate}_${selectedWorkerUid || 'none'}`}>
+            <FactoryWorkerDetailPanel
+              selectedDate={selectedDate}
+              onChangeDate={setSelectedDate}
+              selectedWorkerUid={selectedWorkerUid}
+              onSelectWorker={setSelectedWorkerUid}
+              workers={inspectableWorkers}
+              jigs={jigs}
+              records={effectiveRecords}
+              onAssignWorkerToJig={(jig, w) => handleToggleBlockWorker(jig, w, true)}
+              onRemoveWorkerFromAssignment={handleRemoveWorkerFromAssignment}
+              onViewOnBlueprint={(uid) => {
+                setSelectedWorkerUid(uid);
+                setWorkspaceTab('BLUEPRINT');
+                setTimeout(() => {
+                  blueprintSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 120);
+              }}
+              onClose={() => setWorkspaceTab('BLUEPRINT')}
+              isLight={isLight}
+            />
+          </FactorySectionErrorBoundary>
         )}
 
         {/* Sub-Menu 1: Blueprint & 2-Hour Heatmap */}
@@ -1253,7 +1427,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
 
           {/* Printable / Viewable A3 Factory Blueprint Map Area */}
           <div ref={blueprintSectionRef} className="scroll-mt-6">
-            <div ref={printRef} className="space-y-4">
+            <div ref={printRef} className="space-y-4 factory-print-surface">
               <FactoryBlueprintMap
                 jigs={jigs}
                 records={effectiveRecords}
@@ -1289,7 +1463,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-4">
                     <div className="flex items-center gap-4">
                       <div className="w-12 h-12 rounded-2xl bg-blue-600 text-white flex items-center justify-center font-black text-xl">
-                        {summary.workerName.slice(0, 1)}
+                        {String(summary.workerName || '?').slice(0, 1)}
                       </div>
                       <div>
                         <div className="flex items-center gap-2">
@@ -1350,8 +1524,8 @@ export const PCAdminFactoryDwell: React.FC = () => {
                             </p>
                           </div>
                           <div className="mt-2 pt-2 border-t border-border/40 flex items-center justify-between text-[10px] font-bold">
-                            <span className={isNormal ? 'text-emerald-400' : isResting ? 'text-amber-400' : 'text-rose-400'}>
-                              {isNormal ? '정상 체류' : isResting ? '휴게' : '자리비움'}
+                            <span className={!rec ? 'text-muted-foreground' : isNormal ? 'text-emerald-400' : isResting ? 'text-amber-400' : 'text-rose-400'}>
+                              {!rec ? '미수신' : isNormal ? '정상 체류' : isResting ? '휴게' : '자리비움'}
                             </span>
                             <span className="text-muted-foreground font-mono">
                               {rec ? `${rec.stayMinutesInSlot}분` : '-'}
@@ -1388,9 +1562,25 @@ export const PCAdminFactoryDwell: React.FC = () => {
                 블럭별 계획기간(시작~마감일) 및 투입 인원·공수 통계
               </h3>
               <p className="text-xs text-muted-foreground mt-0.5 font-medium">
-                블럭 설정에서 캘린더 시작일과 종료일을 지정하면 <strong>소요 기간(예: 10일)</strong> 동안 <strong>총 몇 명이 투입되었는지, 일평균 인원과 총 공수</strong>가 자동 산출됩니다.
+                블럭 설정에서 캘린더 시작일과 종료일을 지정하면 <strong>소요 기간(예: 10일)</strong>, 체크리스트 배정인원, 선택일 기준 GPS 감지 인원과 공수가 자동 산출됩니다.
               </p>
             </div>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={async () => {
+                try {
+                  await exportBlockScheduleExcel(selectedDate, blockStatsList, assignedCountByJig);
+                  toast.success('블럭 계획기간 및 공수 통계 엑셀이 생성되었습니다.');
+                } catch {
+                  toast.error('엑셀 내보내기에 실패했습니다.');
+                }
+              }}
+              className="rounded-xl text-xs font-black gap-1.5 border-border cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-500" />
+              <span>엑셀 내보내기</span>
+            </Button>
           </div>
 
           {/* Block Stats Cards Grid */}
@@ -1438,7 +1628,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
                 <div className="text-xs space-y-1">
                   <div className="flex items-center justify-between text-muted-foreground">
                     <span>공정 시작~마감:</span>
-                    <strong className="text-foreground font-mono">{stat.startDate.slice(5)} ~ {stat.endDate.slice(5)}</strong>
+                    <strong className="text-foreground font-mono">{(stat.startDate || '').slice(5)} ~ {(stat.endDate || '').slice(5)}</strong>
                   </div>
                   <div className="flex items-center justify-between">
                     <span className="text-muted-foreground">목표 소요일수:</span>
@@ -1453,20 +1643,24 @@ export const PCAdminFactoryDwell: React.FC = () => {
                 </div>
 
                 {/* Deployed Workers Statistics */}
-                <div className="pt-2 border-t border-border/40 grid grid-cols-2 gap-2 text-center text-xs">
+                <div className="pt-2 border-t border-border/40 grid grid-cols-3 gap-1.5 text-center text-xs">
                   <div className="bg-card p-2 rounded-xl border border-border">
-                    <span className="text-[10px] text-muted-foreground block font-bold">누적 투입 인원</span>
-                    <strong className="text-blue-400 text-sm font-black">{stat.totalWorkersDeployed}명</strong>
+                    <span className="text-[9.5px] text-muted-foreground block font-bold">체크 배정</span>
+                    <strong className="text-cyan-400 text-xs font-black">{assignedCountByJig[stat.jigId] || 0}명</strong>
                   </div>
                   <div className="bg-card p-2 rounded-xl border border-border">
-                    <span className="text-[10px] text-muted-foreground block font-bold">일평균 투입</span>
-                    <strong className="text-emerald-400 text-sm font-black">{stat.avgDailyWorkers}명/일</strong>
+                    <span className="text-[9.5px] text-muted-foreground block font-bold">GPS 감지</span>
+                    <strong className="text-blue-400 text-xs font-black">{stat.totalWorkersDeployed}명</strong>
+                  </div>
+                  <div className="bg-card p-2 rounded-xl border border-border">
+                    <span className="text-[9.5px] text-muted-foreground block font-bold">일평균</span>
+                    <strong className="text-emerald-400 text-xs font-black">{stat.avgDailyWorkers}명</strong>
                   </div>
                 </div>
 
                 {/* Total Man Hours */}
                 <div className="flex items-center justify-between text-[11px] bg-card/60 px-3 py-2 rounded-xl border border-border">
-                  <span className="text-muted-foreground font-bold">누적 체류/투입 공수:</span>
+                  <span className="text-muted-foreground font-bold">체류 공수 (선택일 기준):</span>
                   <span className="font-mono font-black text-foreground">{stat.totalManHours} 시간</span>
                 </div>
 
@@ -1527,18 +1721,36 @@ export const PCAdminFactoryDwell: React.FC = () => {
               </p>
             </div>
 
-            <select
-              value={delayFilterJigId}
-              onChange={(e) => setDelayFilterJigId(e.target.value)}
-              className="px-3.5 py-2 bg-muted border border-border rounded-xl text-xs font-black text-foreground outline-none cursor-pointer"
-            >
-              <option value="ALL">전체 지그/블럭 ({delayLogs.length}건)</option>
-              {jigs.map(j => (
-                <option key={j.id} value={j.id}>
-                  {j.jigName} · {j.blockName} ({delayLogs.filter(l => l.jigId === j.id).length}건)
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={delayFilterJigId}
+                onChange={(e) => setDelayFilterJigId(e.target.value)}
+                className="px-3.5 py-2 bg-muted border border-border rounded-xl text-xs font-black text-foreground outline-none cursor-pointer"
+              >
+                <option value="ALL">전체 지그/블럭 ({delayLogs.length}건)</option>
+                {jigs.map(j => (
+                  <option key={j.id} value={j.id}>
+                    {j.jigName} · {j.blockName} ({delayLogs.filter(l => l.jigId === j.id).length}건)
+                  </option>
+                ))}
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={async () => {
+                  try {
+                    await exportDelayLogsExcel(filteredDelayLogs);
+                    toast.success('공정 지연 기록지 엑셀이 생성되었습니다.');
+                  } catch {
+                    toast.error('엑셀 내보내기에 실패했습니다.');
+                  }
+                }}
+                className="rounded-xl text-xs font-black gap-1.5 border-border cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-500" />
+                <span>엑셀</span>
+              </Button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1649,7 +1861,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
                         </span>
                       </div>
                       <span className="text-[11px] font-mono font-bold text-muted-foreground">
-                        {log.recordedAt.slice(0, 16).replace('T', ' ')}
+                        {(log.recordedAt || '').slice(0, 16).replace('T', ' ')}
                       </span>
                     </div>
 
@@ -1660,19 +1872,40 @@ export const PCAdminFactoryDwell: React.FC = () => {
                       </p>
                     )}
 
-                    <div className="flex items-center justify-between pt-1.5 border-t border-border/50 text-[11px] text-muted-foreground">
-                      <span>당시 진척률 {log.progressAtTime}% {log.delayDays > 0 ? `• +${log.delayDays}일 지연` : ''} • 기록자: {log.recordedByName}</span>
-                      {log.resolved ? (
-                        <span className="text-emerald-400 font-black">✅ {log.resolvedNote || '조치 완료'}</span>
-                      ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border/50 text-[11px] text-muted-foreground">
+                      <span>당시 진척률 {log.progressAtTime ?? 0}% {(log.delayDays || 0) > 0 ? `• +${log.delayDays}일 지연` : ''} • 기록자: {log.recordedByName || '-'}</span>
+                      <div className="flex items-center gap-3">
+                        {log.resolved ? (
+                          <>
+                            <span className="text-emerald-400 font-black">✅ {log.resolvedNote || '조치 완료'}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleReopenDelay(log.id)}
+                              className="inline-flex items-center gap-1 text-amber-400 hover:underline font-bold cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              다시 열기
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleResolveDelay(log.id)}
+                            className="text-emerald-400 hover:underline font-black cursor-pointer"
+                          >
+                            조치 완료 처리 →
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => handleResolveDelay(log.id)}
-                          className="text-emerald-400 hover:underline font-black cursor-pointer"
+                          onClick={() => handleDeleteDelay(log)}
+                          className="inline-flex items-center gap-1 text-rose-400 hover:underline font-bold cursor-pointer"
+                          title="기록 삭제"
                         >
-                          조치 완료 처리 →
+                          <Trash2 className="w-3 h-3" />
+                          삭제
                         </button>
-                      )}
+                      </div>
                     </div>
                   </div>
                 ))
@@ -1704,8 +1937,8 @@ export const PCAdminFactoryDwell: React.FC = () => {
               </p>
             </div>
 
-            {/* Filters */}
-            <div className="flex flex-wrap items-center gap-3">
+            {/* Filters, Sort & Excel Export */}
+            <div className="flex flex-wrap items-center gap-2.5">
               {/* Team Selector */}
               <select
                 value={selectedTeamFilter}
@@ -1718,6 +1951,43 @@ export const PCAdminFactoryDwell: React.FC = () => {
                 ))}
               </select>
 
+              {/* Verdict Filter */}
+              <select
+                value={dwellVerdictFilter}
+                onChange={(e) => setDwellVerdictFilter(e.target.value as typeof dwellVerdictFilter)}
+                className="px-3 py-2 bg-muted border border-border rounded-xl text-xs font-bold text-foreground outline-none cursor-pointer"
+              >
+                <option value="ALL">전체 판정</option>
+                <option value="EXCELLENT">최우수 (85%+)</option>
+                <option value="NORMAL">양호 (65%+)</option>
+                <option value="WARNING">주의 요망 (45%+)</option>
+                <option value="CRITICAL_AWAY">공정 이탈 (&lt;45%)</option>
+              </select>
+
+              {/* Sort Selector */}
+              <select
+                value={dwellSortBy}
+                onChange={(e) => setDwellSortBy(e.target.value as typeof dwellSortBy)}
+                className="px-3 py-2 bg-muted border border-border rounded-xl text-xs font-bold text-foreground outline-none cursor-pointer"
+              >
+                <option value="COMPLIANCE_ASC">준수율 낮은순</option>
+                <option value="COMPLIANCE_DESC">준수율 높은순</option>
+                <option value="DWELL_DESC">블럭 체류 긴순</option>
+                <option value="AWAY_DESC">자리비움 긴순</option>
+                <option value="NAME_ASC">이름순</option>
+              </select>
+
+              {/* Toggle checklist-assigned workers without GPS */}
+              <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-muted/60 border border-border rounded-xl text-[11px] font-bold text-foreground cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeAssignedWithoutGps}
+                  onChange={(e) => setIncludeAssignedWithoutGps(e.target.checked)}
+                  className="accent-blue-500"
+                />
+                <span>배정·미감지 포함</span>
+              </label>
+
               {/* Search */}
               <div className="relative">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
@@ -1726,9 +1996,27 @@ export const PCAdminFactoryDwell: React.FC = () => {
                   placeholder="작업자명 / 사번 / 블럭 검색..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="pl-9 pr-4 py-2 bg-muted border border-border rounded-xl text-xs font-bold text-foreground outline-none w-52 focus:ring-2 focus:ring-blue-500/20"
+                  className="pl-9 pr-4 py-2 bg-muted border border-border rounded-xl text-xs font-bold text-foreground outline-none w-48 focus:ring-2 focus:ring-blue-500/20"
                 />
               </div>
+
+              {/* Excel Export */}
+              <Button
+                type="button"
+                variant="outline"
+                onClick={async () => {
+                  try {
+                    await exportDwellSummariesExcel(selectedDate, filteredSummaries, effectiveRecords);
+                    toast.success('체류시간 감리 집계표 엑셀이 생성되었습니다.');
+                  } catch {
+                    toast.error('엑셀 내보내기에 실패했습니다.');
+                  }
+                }}
+                className="rounded-xl text-xs font-black gap-1.5 border-border cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-500" />
+                <span>엑셀</span>
+              </Button>
             </div>
           </div>
 
@@ -1772,46 +2060,46 @@ export const PCAdminFactoryDwell: React.FC = () => {
                         <td className="py-4 px-6">
                           <div className="flex items-center gap-3">
                             <div className="w-8 h-8 rounded-xl bg-blue-500/10 text-blue-500 flex items-center justify-center font-black">
-                              {s.workerName.slice(0, 1)}
+                              {String(s.workerName || '?').slice(0, 1)}
                             </div>
                             <div>
-                              <p className="font-black text-foreground">{s.workerName}</p>
-                              <p className="text-[10px] text-muted-foreground font-mono">{s.employeeId}</p>
+                              <p className="font-black text-foreground">{s.workerName || '이름없음'}</p>
+                              <p className="text-[10px] text-muted-foreground font-mono">{s.employeeId || '-'}</p>
                             </div>
                           </div>
                         </td>
 
                         {/* Team & Role */}
                         <td className="py-4 px-4">
-                          <p className="font-bold text-foreground">{s.teamName}</p>
-                          <p className="text-[10px] text-muted-foreground font-semibold">{s.jobRole}</p>
+                          <p className="font-bold text-foreground">{s.teamName || '미지정팀'}</p>
+                          <p className="text-[10px] text-muted-foreground font-semibold">{s.jobRole || '작업자'}</p>
                         </td>
 
                         {/* Assigned Block */}
                         <td className="py-4 px-4">
                           <span className="px-2.5 py-1 rounded-lg text-xs font-black bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                            {s.assignedBlockName}
+                            {s.assignedBlockName || '미배정'}
                           </span>
                         </td>
 
-                        {/* Assigned Block Dwell (사용자 핵심 요구: "몇시 몇분동안 체류 했다") */}
+                        {/* Assigned Block Dwell */}
                         <td className="py-4 px-5">
                           <div className="font-black text-emerald-400 text-sm font-mono">
-                            {formatMinutesToKorean(s.workBlockDwellMinutes)} 체류
+                            {formatMinutesToKorean(s.workBlockDwellMinutes || 0)} 체류
                           </div>
                           <span className="text-[10px] text-muted-foreground font-semibold">
-                            공정 실작업 투입 인정
+                            {(s.totalShiftMinutes || 0) > 0 ? '공정 실작업 투입 인정' : 'GPS 신호 대기'}
                           </span>
                         </td>
 
                         {/* Rest Area Dwell */}
                         <td className="py-4 px-4 font-mono font-bold text-amber-400">
-                          {formatMinutesToKorean(s.restAreaMinutes)}
+                          {formatMinutesToKorean(s.restAreaMinutes || 0)}
                         </td>
 
                         {/* Away Dwell */}
                         <td className="py-4 px-4 font-mono font-black text-rose-400">
-                          {s.awayMinutes > 0 ? (
+                          {(s.awayMinutes || 0) > 0 ? (
                             <span className="flex items-center gap-1">
                               <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
                               {formatMinutesToKorean(s.awayMinutes)}
@@ -1827,35 +2115,39 @@ export const PCAdminFactoryDwell: React.FC = () => {
                             <div className="w-16 bg-muted rounded-full h-2 overflow-hidden">
                               <div
                                 className={`h-full ${
-                                  s.complianceRate >= 80 ? 'bg-emerald-500' : s.complianceRate >= 60 ? 'bg-amber-500' : 'bg-rose-500'
+                                  (s.complianceRate || 0) >= 80 ? 'bg-emerald-500' : (s.complianceRate || 0) >= 60 ? 'bg-amber-500' : 'bg-rose-500'
                                 }`}
-                                style={{ width: `${s.complianceRate}%` }}
+                                style={{ width: `${s.complianceRate || 0}%` }}
                               />
                             </div>
-                            <span className="font-mono font-black text-xs">{s.complianceRate}%</span>
+                            <span className="font-mono font-black text-xs">{s.complianceRate || 0}%</span>
                           </div>
                         </td>
 
                         {/* 8-Slot Timeline Pills */}
                         <td className="py-4 px-6 text-center">
                           <div className="flex items-center justify-center gap-1">
-                            {s.slotRecords.map((r, i) => (
-                              <span
-                                key={r.slot}
-                                title={`${r.slot}: ${r.locationLabel}`}
-                                className={`w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-black ${
-                                  r.status === 'NORMAL'
-                                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                                    : r.status === 'RESTING'
-                                    ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                                    : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                              }`}
-                            >
-                              {i + 1}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
+                            {(Array.isArray(s.slotRecords) ? s.slotRecords : []).length === 0 ? (
+                              <span className="text-[10px] font-bold text-muted-foreground">미수신</span>
+                            ) : (
+                              (s.slotRecords || []).map((r, i) => (
+                                <span
+                                  key={`${r.slot}_${i}`}
+                                  title={`${r.slot}: ${r.locationLabel || '-'}`}
+                                  className={`w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-black ${
+                                    r.status === 'NORMAL'
+                                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                      : r.status === 'RESTING'
+                                      ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                                      : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
+                                  }`}
+                                >
+                                  {i + 1}
+                                </span>
+                              ))
+                            )}
+                          </div>
+                        </td>
 
                       {/* Verdict */}
                       <td className="py-4 px-4 text-center">
@@ -1915,7 +2207,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border pb-4">
                     <div className="flex items-center gap-4">
                       <div className="w-12 h-12 rounded-2xl bg-blue-600 text-white flex items-center justify-center font-black text-xl">
-                        {summary.workerName.slice(0, 1)}
+                        {String(summary.workerName || '?').slice(0, 1)}
                       </div>
                       <div>
                         <div className="flex items-center gap-2">
@@ -1984,8 +2276,8 @@ export const PCAdminFactoryDwell: React.FC = () => {
                             </p>
                           </div>
                           <div className="mt-2 pt-2 border-t border-border/40 flex items-center justify-between text-[10px] font-bold">
-                            <span className={isNormal ? 'text-emerald-400' : isResting ? 'text-amber-400' : 'text-rose-400'}>
-                              {isNormal ? '정상 체류' : isResting ? '휴게' : '자리비움'}
+                            <span className={!rec ? 'text-muted-foreground' : isNormal ? 'text-emerald-400' : isResting ? 'text-amber-400' : 'text-rose-400'}>
+                              {!rec ? '미수신' : isNormal ? '정상 체류' : isResting ? '휴게' : '자리비움'}
                             </span>
                             <span className="text-muted-foreground font-mono">
                               {rec ? `${rec.stayMinutesInSlot}분` : '-'}
@@ -2193,7 +2485,7 @@ export const PCAdminFactoryDwell: React.FC = () => {
                       <div key={log.id} className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-[11px] space-y-0.5">
                         <div className="flex items-center justify-between text-[9.5px] text-rose-300 font-bold">
                           <span>{DELAY_REASON_CATEGORIES[log.category]}</span>
-                          <span className="font-mono">{log.recordedAt.slice(0, 16).replace('T', ' ')}</span>
+                          <span className="font-mono">{(log.recordedAt || '').slice(0, 16).replace('T', ' ')}</span>
                         </div>
                         <p className="font-bold text-foreground">{log.reason}</p>
                         {log.actionPlan && <p className="text-[10px] text-cyan-400">대책: {log.actionPlan}</p>}

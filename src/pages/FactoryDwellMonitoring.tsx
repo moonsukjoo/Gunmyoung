@@ -10,7 +10,8 @@ import {
   BlockDelayLog,
   DelayReasonCategory,
   DELAY_REASON_CATEGORIES,
-  FactoryBoundaryCalibration
+  FactoryBoundaryCalibration,
+  FactoryBlockAssignment
 } from '../types';
 import { 
   fetchFactoryJigs, 
@@ -28,8 +29,12 @@ import {
   computeZoneDwellHeatmap,
   TWO_HOUR_WINDOWS,
   getWindowForSlot,
+  getLocalDateString,
   fetchFactoryCalibration,
-  reconcileJigsWithCalibration
+  reconcileJigsWithCalibration,
+  fetchBlockAssignmentsByDate,
+  reconcileRecordsWithAssignedJig,
+  computeWorkerDwellSummary
 } from '../services/factoryTrackingService';
 import { FactoryBlueprintMap } from '../components/FactoryBlueprintMap';
 import { FactoryGpsCalibrationPanel } from '../components/FactoryGpsCalibrationPanel';
@@ -66,12 +71,13 @@ export const FactoryDwellMonitoring: React.FC = () => {
   const { profile } = useAuth();
   const isCEO = profile?.role === 'CEO' || profile?.email?.toLowerCase() === 'tjrwnfjqm1@gmail.com';
 
-  const [selectedDate, setSelectedDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [selectedDate, setSelectedDate] = useState<string>(getLocalDateString());
   const [selectedSlot, setSelectedSlot] = useState<TrackingSlotTime>('08:20');
   const [jigs, setJigs] = useState<FactoryJig[]>(DEFAULT_FACTORY_JIGS);
   const [records, setRecords] = useState<FactoryGpsRecord[]>([]);
   const [dwellSummaries, setDwellSummaries] = useState<WorkerDwellSummary[]>([]);
   const [delayLogs, setDelayLogs] = useState<BlockDelayLog[]>([]);
+  const [assignments, setAssignments] = useState<FactoryBlockAssignment[]>([]);
   const [calibration, setCalibration] = useState<FactoryBoundaryCalibration | null>(null);
   const [loading, setLoading] = useState(true);
   const [isSeeding, setIsSeeding] = useState(false);
@@ -104,14 +110,66 @@ export const FactoryDwellMonitoring: React.FC = () => {
     return diffDays > 0 ? diffDays : 1;
   }, [editStartDate, editEndDate]);
 
+  const assignedJigByWorkerUid = useMemo(() => {
+    const map = new Map<string, { jigId: string; jigName: string; blockName: string }>();
+    (assignments || []).forEach(a => {
+      const info = { jigId: a.jigId, jigName: a.jigName || '', blockName: a.blockName || '' };
+      (a.workers || []).forEach(w => { if (w?.uid) map.set(w.uid, info); });
+      (a.workerUids || []).forEach(uid => { if (uid && !map.has(uid)) map.set(uid, info); });
+    });
+    return map;
+  }, [assignments]);
+
+  const effectiveRecords = useMemo(() => {
+    if (assignedJigByWorkerUid.size === 0) return records;
+    const byWorker = new Map<string, FactoryGpsRecord[]>();
+    records.forEach(r => {
+      if (!byWorker.has(r.workerUid)) byWorker.set(r.workerUid, []);
+      byWorker.get(r.workerUid)!.push(r);
+    });
+    const out: FactoryGpsRecord[] = [];
+    byWorker.forEach((wRecs, uid) => {
+      const assigned = assignedJigByWorkerUid.get(uid);
+      if (assigned) out.push(...reconcileRecordsWithAssignedJig(wRecs, assigned.jigId));
+      else out.push(...wRecs);
+    });
+    return out;
+  }, [records, assignedJigByWorkerUid]);
+
+  const effectiveSummaries = useMemo(() => {
+    const recByUid = new Map<string, FactoryGpsRecord[]>();
+    effectiveRecords.forEach(r => {
+      if (!recByUid.has(r.workerUid)) recByUid.set(r.workerUid, []);
+      recByUid.get(r.workerUid)!.push(r);
+    });
+    return dwellSummaries.map(s => {
+      const assigned = assignedJigByWorkerUid.get(s.workerUid);
+      const wRecs = recByUid.get(s.workerUid);
+      if (assigned && wRecs && wRecs.length > 0) {
+        return computeWorkerDwellSummary(
+          s.workerUid,
+          s.workerName,
+          s.employeeId,
+          s.teamName,
+          s.jobRole,
+          assigned.jigId,
+          selectedDate,
+          wRecs,
+          jigs
+        );
+      }
+      return assigned ? { ...s, assignedJigId: assigned.jigId, assignedBlockName: assigned.blockName } : s;
+    });
+  }, [dwellSummaries, effectiveRecords, assignedJigByWorkerUid, selectedDate, jigs]);
+
   const blockStats = useMemo(() => {
-    return computeAllBlockStats(jigs, records);
-  }, [jigs, records]);
+    return computeAllBlockStats(jigs, effectiveRecords);
+  }, [jigs, effectiveRecords]);
 
   const activeTwoHourWindow = useMemo(() => getWindowForSlot(selectedSlot), [selectedSlot]);
   const twoHourHeatmap = useMemo(
-    () => computeZoneDwellHeatmap(jigs, records, '2H_WINDOW', selectedSlot, activeTwoHourWindow.id),
-    [jigs, records, selectedSlot, activeTwoHourWindow.id]
+    () => computeZoneDwellHeatmap(jigs, effectiveRecords, '2H_WINDOW', selectedSlot, activeTwoHourWindow.id),
+    [jigs, effectiveRecords, selectedSlot, activeTwoHourWindow.id]
   );
 
   useEffect(() => {
@@ -126,12 +184,20 @@ export const FactoryDwellMonitoring: React.FC = () => {
     if (!isCEO) return;
     setLoading(true);
     try {
-      const [fetchedJigs, fetchedRecords, fetchedSummaries, fetchedDelayLogs, fetchedCalibration] = await Promise.all([
+      const [
+        fetchedJigs,
+        fetchedRecords,
+        fetchedSummaries,
+        fetchedDelayLogs,
+        fetchedCalibration,
+        fetchedAssignments
+      ] = await Promise.all([
         fetchFactoryJigs(),
         fetchGpsRecordsByDate(selectedDate),
         fetchDwellSummariesByDate(selectedDate),
         fetchDelayLogs(),
-        fetchFactoryCalibration()
+        fetchFactoryCalibration(),
+        fetchBlockAssignmentsByDate(selectedDate)
       ]);
 
       const baseJigs = fetchedJigs.length > 0 ? fetchedJigs : DEFAULT_FACTORY_JIGS;
@@ -140,6 +206,7 @@ export const FactoryDwellMonitoring: React.FC = () => {
       setDwellSummaries(fetchedSummaries);
       setDelayLogs(fetchedDelayLogs);
       setCalibration(fetchedCalibration);
+      setAssignments(fetchedAssignments);
     } catch (err) {
       console.error(err);
       toast.error('데이터를 불러오지 못했습니다.');
@@ -180,6 +247,10 @@ export const FactoryDwellMonitoring: React.FC = () => {
 
   const handleSaveJig = async () => {
     if (!editingJig) return;
+    if (editStartDate && editEndDate && editEndDate < editStartDate) {
+      toast.error('공정 마감일은 시작일보다 빠를 수 없습니다.');
+      return;
+    }
     try {
       await updateFactoryJig(editingJig.id, {
         blockName: editBlockName.trim(),
@@ -251,13 +322,14 @@ export const FactoryDwellMonitoring: React.FC = () => {
   };
 
   const filteredSummaries = useMemo(() => {
-    return dwellSummaries.filter(s => 
-      !searchQuery.trim() ||
-      s.workerName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      s.employeeId.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      s.assignedBlockName.toLowerCase().includes(searchQuery.toLowerCase())
+    const q = searchQuery.trim().toLowerCase();
+    return effectiveSummaries.filter(s =>
+      !q ||
+      String(s.workerName || '').toLowerCase().includes(q) ||
+      String(s.employeeId || '').toLowerCase().includes(q) ||
+      String(s.assignedBlockName || '').toLowerCase().includes(q)
     );
-  }, [dwellSummaries, searchQuery]);
+  }, [effectiveSummaries, searchQuery]);
 
   if (!isCEO) {
     return (
@@ -309,7 +381,19 @@ export const FactoryDwellMonitoring: React.FC = () => {
             className="px-3 py-2 rounded-xl bg-card border border-border text-foreground hover:bg-muted text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shadow-sm whitespace-nowrap shrink-0"
           >
             <Monitor className="w-3.5 h-3.5 text-blue-500" />
-            PC 전용 관제 열기
+            PC 관제 열기
+          </button>
+          <button
+            onClick={() => navigate('/admin/pc/factory-dwell?tab=CHECKLIST')}
+            className="px-3 py-2 rounded-xl bg-card border border-border text-foreground hover:bg-muted text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+          >
+            체크리스트
+          </button>
+          <button
+            onClick={() => navigate('/admin/pc/factory-dwell?tab=INDIVIDUAL')}
+            className="px-3 py-2 rounded-xl bg-card border border-border text-foreground hover:bg-muted text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0"
+          >
+            개인 기록
           </button>
 
           {/* Seed Simulation Button */}
@@ -475,7 +559,7 @@ export const FactoryDwellMonitoring: React.FC = () => {
         <div className="space-y-3">
           <FactoryBlueprintMap
             jigs={jigs}
-            records={records}
+            records={effectiveRecords}
             delayLogs={delayLogs}
             calibration={calibration}
             selectedSlot={selectedSlot}
@@ -560,10 +644,10 @@ export const FactoryDwellMonitoring: React.FC = () => {
                   <div className="mt-2.5 pt-2 border-t border-border/40 flex items-center justify-between text-[10px]">
                     <span className="text-muted-foreground font-bold">8개 슬롯 위치:</span>
                     <div className="flex gap-1">
-                      {s.slotRecords.map((r, i) => (
+                      {(Array.isArray(s.slotRecords) ? s.slotRecords : []).map((r, i) => (
                         <span
-                          key={r.slot}
-                          title={`${r.slot}: ${r.locationLabel}`}
+                          key={`${r.slot}_${i}`}
+                          title={`${r.slot}: ${r.locationLabel || '-'}`}
                           className={`w-5 h-5 rounded flex items-center justify-center font-black font-mono tabular-nums text-[9px] ${
                             r.status === 'NORMAL'
                               ? 'bg-emerald-500/20 text-emerald-400'
@@ -709,7 +793,7 @@ export const FactoryDwellMonitoring: React.FC = () => {
                       </span>
                     </div>
                     <span className="text-[10px] font-mono text-muted-foreground shrink-0">
-                      {log.recordedAt.slice(0, 16).replace('T', ' ')}
+                      {(log.recordedAt || '').slice(0, 16).replace('T', ' ')}
                     </span>
                   </div>
 
@@ -1012,7 +1096,7 @@ export const FactoryDwellMonitoring: React.FC = () => {
                     <div key={log.id} className="p-2 rounded-xl bg-rose-500/10 border border-rose-500/20 text-[11px] space-y-0.5">
                       <div className="flex items-center justify-between text-[9.5px] text-rose-300 font-bold">
                         <span>{DELAY_REASON_CATEGORIES[log.category]}</span>
-                        <span className="font-mono">{log.recordedAt.slice(0, 16).replace('T', ' ')}</span>
+                        <span className="font-mono">{(log.recordedAt || '').slice(0, 16).replace('T', ' ')}</span>
                       </div>
                       <p className="font-bold text-foreground">{log.reason}</p>
                       {log.actionPlan && <p className="text-[10px] text-cyan-400">대책: {log.actionPlan}</p>}

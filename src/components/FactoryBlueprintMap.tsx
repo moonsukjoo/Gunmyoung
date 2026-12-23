@@ -1821,11 +1821,11 @@ export const FactoryBlueprintMap: React.FC<FactoryBlueprintMapProps> = ({
                     y="5"
                     textAnchor="middle"
                     fill="#38bdf8"
-                    fontSize={jig.blockName.length > 9 ? '12.5' : '15'}
+                    fontSize={(jig.blockName || '').length > 9 ? '12.5' : '15'}
                     fontWeight="900"
                     letterSpacing="0.5"
                   >
-                    {jig.blockName}
+                    {jig.blockName || '-'}
                   </text>
                 </g>
 
@@ -2067,7 +2067,7 @@ export const FactoryBlueprintMap: React.FC<FactoryBlueprintMapProps> = ({
                   fontSize={isSelected ? '10' : '8.5'}
                   fontWeight="900"
                 >
-                  {worker.workerName.slice(0, 1)}
+                  {(worker.workerName || '?').slice(0, 1)}
                 </text>
 
                 {/* Worker Name Label Tag */}

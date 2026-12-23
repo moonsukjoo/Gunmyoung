@@ -72,9 +72,13 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
   // Map workerUid -> assigned { jigId, jigName, blockName }
   const assignedJigByWorker = useMemo(() => {
     const map = new Map<string, { jigId: string; jigName: string; blockName: string }>();
-    assignments.forEach(a => {
+    (assignments || []).forEach(a => {
+      const info = { jigId: a.jigId, jigName: a.jigName || '', blockName: a.blockName || '' };
       (a.workers || []).forEach(w => {
-        map.set(w.uid, { jigId: a.jigId, jigName: a.jigName, blockName: a.blockName });
+        if (w?.uid) map.set(w.uid, info);
+      });
+      (a.workerUids || []).forEach(uid => {
+        if (uid && !map.has(uid)) map.set(uid, info);
       });
     });
     return map;
@@ -85,7 +89,8 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
     const workerMap = new Map<string, { count: number; blocks: Set<string> }>();
     const jigWorkerSet = new Map<string, Set<string>>();
 
-    records.forEach(r => {
+    (records || []).forEach(r => {
+      if (!r?.workerUid) return;
       if (!workerMap.has(r.workerUid)) {
         workerMap.set(r.workerUid, { count: 0, blocks: new Set() });
       }
@@ -105,7 +110,7 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
   }, [records]);
 
   const activeAssignment = activeJig ? assignmentByJig.get(activeJig.id) : undefined;
-  const checkedWorkers: BlockAssignedWorker[] = activeAssignment?.workers || [];
+  const checkedWorkers: BlockAssignedWorker[] = (activeAssignment?.workers || []).filter(w => Boolean(w?.uid));
   const checkedUidSet = useMemo(
     () => new Set(checkedWorkers.map(w => w.uid)),
     [checkedWorkers]
@@ -114,8 +119,8 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
   // Unique teams for quick filtering
   const uniqueTeams = useMemo(() => {
     const set = new Set<string>();
-    rosterWorkers.forEach(w => {
-      if (w.teamName) set.add(w.teamName);
+    (rosterWorkers || []).forEach(w => {
+      if (w?.teamName) set.add(String(w.teamName));
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'ko'));
   }, [rosterWorkers]);
@@ -127,8 +132,14 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
   // Filtered checklist rows
   const filteredRoster = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return rosterWorkers.filter(w => {
-      if (teamFilter !== 'ALL' && w.teamName !== teamFilter) return false;
+    return (rosterWorkers || []).filter(w => {
+      if (!w || !w.uid) return false;
+      const teamName = String(w.teamName || '');
+      const displayName = String(w.displayName || '');
+      const employeeId = String(w.employeeId || '');
+      const jobRole = String(w.jobRole || '');
+
+      if (teamFilter !== 'ALL' && teamName !== teamFilter) return false;
 
       const assignedHere = checkedUidSet.has(w.uid);
       const assignedAny = assignedJigByWorker.has(w.uid);
@@ -137,10 +148,10 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
 
       if (!q) return true;
       return (
-        w.displayName.toLowerCase().includes(q) ||
-        w.employeeId.toLowerCase().includes(q) ||
-        w.teamName.toLowerCase().includes(q) ||
-        w.jobRole.toLowerCase().includes(q)
+        displayName.toLowerCase().includes(q) ||
+        employeeId.toLowerCase().includes(q) ||
+        teamName.toLowerCase().includes(q) ||
+        jobRole.toLowerCase().includes(q)
       );
     });
   }, [rosterWorkers, teamFilter, statusFilter, searchQuery, checkedUidSet, assignedJigByWorker]);
@@ -326,20 +337,23 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
                     >
                       <button
                         type="button"
-                        onClick={() => onInspectWorker(w.uid)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (w.uid) onInspectWorker(w.uid);
+                        }}
                         className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer hover:underline"
                         title="이 작업자의 개인 상세 기록 보기"
                       >
                         <CheckCircle2 className={`w-4 h-4 shrink-0 ${detectedAtHere ? 'text-emerald-500' : isLight ? 'text-blue-600' : 'text-blue-400'}`} />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 text-xs font-black text-foreground">
-                            <span className="truncate">{w.displayName}</span>
+                            <span className="truncate">{w.displayName || '이름없음'}</span>
                             <span className="font-mono tabular-nums text-[11px] font-medium text-muted-foreground">
-                              ({w.employeeId})
+                              ({w.employeeId || '-'})
                             </span>
                           </div>
                           <p className="text-[11px] text-muted-foreground truncate">
-                            {w.teamName} · {gps ? `GPS ${gps.count}회` : '미감지'}
+                            {w.teamName || '미지정팀'} · {gps ? `GPS ${gps.count}회` : '미감지'}
                           </p>
                         </div>
                       </button>
@@ -347,7 +361,10 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => onInspectWorker(w.uid)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (w.uid) onInspectWorker(w.uid);
+                          }}
                           className={`px-2 py-1.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
                             isLight ? 'text-blue-600 hover:bg-blue-50' : 'text-blue-400 hover:bg-blue-500/15'
                           }`}
@@ -358,7 +375,10 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
                         <button
                           type="button"
                           disabled={isSaving}
-                          onClick={() => onToggleWorker(activeJig, w, false)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleWorker(activeJig, w, false);
+                          }}
                           className={`px-2 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer ${
                             isLight ? 'text-rose-600 hover:bg-rose-50' : 'text-rose-400 hover:bg-rose-500/15'
                           }`}
@@ -477,12 +497,12 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
 
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2 text-xs font-black text-foreground">
-                              <span>{w.displayName}</span>
+                              <span>{w.displayName || '이름없음'}</span>
                               <span className="font-mono tabular-nums text-[11px] font-medium text-muted-foreground">
-                                {w.employeeId}
+                                {w.employeeId || '-'}
                               </span>
                               <span className="text-[11px] font-bold text-muted-foreground truncate">
-                                · {w.teamName} ({w.jobRole})
+                                · {w.teamName || '미지정팀'} ({w.jobRole || '작업자'})
                               </span>
                             </div>
 
@@ -514,7 +534,10 @@ export const FactoryBlockAssignmentPanel: React.FC<FactoryBlockAssignmentPanelPr
 
                         <button
                           type="button"
-                          onClick={() => onInspectWorker(w.uid)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (w.uid) onInspectWorker(w.uid);
+                          }}
                           className="h-8 px-3 rounded-lg border border-border bg-card hover:bg-muted text-[11px] font-bold text-foreground inline-flex items-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap"
                         >
                           <Eye className="w-3.5 h-3.5 text-muted-foreground" />
