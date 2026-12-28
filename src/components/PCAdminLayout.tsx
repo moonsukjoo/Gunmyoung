@@ -157,6 +157,7 @@ export const PC_ADMIN_NAV_CATEGORIES: NavCategory[] = [
           { id: 'attendance', label: '월간 근태 현황 총괄', desc: '일별·월별 출퇴근 및 연장근무 집계', icon: Clock, to: '/admin/pc/attendance' },
           { id: 'leave', label: '연차 · 휴가 결재', desc: '휴가 신청 승인 및 잔여 연차 관리', icon: CalendarDays, to: '/admin/pc/leave' },
           { id: 'worklog', label: '작업일지 총괄 관리', desc: '현장 조업 일지 검수 및 승인', icon: ClipboardList, to: '/admin/pc/worklog' },
+          { id: 'block_efficiency', label: '완료 BLOCK 능률 분석표', desc: '출면부 사진 AI인식 누적 · 호선/블럭 능률 및 엑셀 자동계산', icon: FileSpreadsheet, to: '/admin/pc/block-efficiency' },
         ]
       },
       {

@@ -1466,14 +1466,37 @@ export const AttendanceManagement: React.FC = () => {
                       {attendanceData.map((att) => (
                         <Card key={att.id} className="p-3.5 bg-card border-border rounded-2xl shadow-xs">
                           <div className="flex items-center justify-between">
-                            <div>
-                              <p className="text-xs font-black text-foreground">{format(parseISO(att.date), 'yyyy.MM.dd (EEEE)', { locale: ko })}</p>
-                              <div className="flex items-center gap-3 text-[11px] font-bold text-muted-foreground mt-1">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <p className="text-xs font-black text-foreground">{format(parseISO(att.date), 'yyyy.MM.dd (EEEE)', { locale: ko })}</p>
+                                {att.source === 'WORK_INSTRUCTION' && (
+                                  <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 whitespace-nowrap">
+                                    작업지시서
+                                  </span>
+                                )}
+                                {att.source === 'WORK_INSTRUCTION' && att.isSpecialDay && (
+                                  <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                                    {att.specialDayLabel || '주말/공휴일'} 1.5배
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-x-3 gap-y-0.5 flex-wrap text-[11px] font-bold text-muted-foreground mt-1">
                                 <span>출근: <strong className="text-foreground">{att.clockIn ? format(new Date(att.clockIn), 'HH:mm') : '-'}</strong></span>
                                 <span>퇴근: <strong className="text-foreground">{att.clockOut ? format(new Date(att.clockOut), 'HH:mm') : '-'}</strong></span>
-                                <span>인정: <strong className="text-primary">{att.workHours?.toFixed(1) || '0.0'}h</strong></span>
-                                {att.overtimeHours ? <span>잔업: <strong className="text-amber-600">+{att.overtimeHours.toFixed(1)}h</strong></span> : null}
+                                <span>기본: <strong className="text-primary">{att.workHours?.toFixed(1) || '0.0'}h</strong></span>
+                                {att.overtimeHours ? (
+                                  <span>
+                                    잔업: <strong className="text-amber-600">+{att.overtimeHours.toFixed(1)}h</strong>
+                                    {att.rawOvertimeHours ? <span className="text-[10px] font-medium text-muted-foreground"> (실제 {att.rawOvertimeHours}h×1.5)</span> : null}
+                                  </span>
+                                ) : null}
+                                {att.source === 'WORK_INSTRUCTION' && att.status !== 'ABSENT' && (
+                                  <span>합계: <strong className="text-emerald-600 dark:text-emerald-400">{((att.workHours || 0) + (att.overtimeHours || 0)).toFixed(1)}h</strong></span>
+                                )}
                               </div>
+                              {att.memo && (
+                                <p className="text-[10px] font-medium text-muted-foreground mt-0.5 truncate">{att.memo}</p>
+                              )}
                             </div>
 
                             {editingId === att.id ? (

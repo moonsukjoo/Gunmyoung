@@ -255,6 +255,20 @@ export interface Attendance {
   attendancePointAmountKrw?: number;
   attendancePointsDelta?: number;
   attendancePointAwardedAt?: string;
+  // 작업지시서(출면부 사진) 자동 반영 메타데이터
+  source?: 'GPS' | 'MANUAL' | 'WORK_INSTRUCTION';
+  workInstructionLogId?: string;
+  rawRegularHours?: number;
+  rawOvertimeHours?: number;
+  overtimeMultiplier?: number;
+  isSpecialDay?: boolean;
+  specialDayLabel?: string;
+  shipNo?: string;
+  blockNo?: string;
+  userName?: string;
+  departmentId?: string;
+  departmentName?: string;
+  syncedAt?: string;
 }
 
 export interface AccidentCase {
@@ -819,3 +833,244 @@ export interface FactoryBlockAssignment {
   updatedByUid: string;
   updatedByName?: string;
 }
+
+// ==========================================
+// 완료 BLOCK 능률 분석표 (PCAdmin) & 출면부 사진 기록
+// ==========================================
+
+export type EfficiencyTradeKey = 'pange' | 'chibu' | 'yongjeop' | 'sasang' | 'uijang';
+
+export const EFFICIENCY_TRADE_ORDER: EfficiencyTradeKey[] = [
+  'pange',
+  'chibu',
+  'yongjeop',
+  'sasang',
+  'uijang',
+];
+
+export interface EfficiencyTradeMeta {
+  key: EfficiencyTradeKey;
+  label: string;
+  actualLabel: string; // '실투입' or '합계'
+  defaultWeight: number; // 환산능률 기본 가중치 (%)
+  hasSubTeamsByDefault: boolean;
+}
+
+export const EFFICIENCY_TRADE_META: Record<EfficiencyTradeKey, EfficiencyTradeMeta> = {
+  pange: { key: 'pange', label: '판계', actualLabel: '실투입', defaultWeight: 0, hasSubTeamsByDefault: false },
+  chibu: { key: 'chibu', label: '취부', actualLabel: '합계', defaultWeight: 30, hasSubTeamsByDefault: true },
+  yongjeop: { key: 'yongjeop', label: '용접', actualLabel: '합계', defaultWeight: 50, hasSubTeamsByDefault: true },
+  sasang: { key: 'sasang', label: '사상', actualLabel: '실투입', defaultWeight: 15, hasSubTeamsByDefault: true },
+  uijang: { key: 'uijang', label: '의장', actualLabel: '실투입', defaultWeight: 0, hasSubTeamsByDefault: false },
+};
+
+export interface EfficiencyTeamColumn {
+  id: string;
+  trade: EfficiencyTradeKey;
+  label: string;
+  groupType?: 'DIRECT' | 'OUTSOURCE' | 'SUB_PROCESS';
+  keywords?: string[]; // AI 사진인식 매칭 보조 키워드 (e.g. ['최락권'])
+}
+
+export interface EfficiencyConfig {
+  id: string; // 'default'
+  teams: EfficiencyTeamColumn[];
+  conversionWeights: Record<EfficiencyTradeKey, number>;
+  conversionMode: 'TRADE_ACTUAL' | 'WEIGHTED_EFFICIENCY';
+  updatedAt: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export interface BlockEfficiencyBudget {
+  id: string; // `${month}__${safeShipNo}__${safeBlockNo}`
+  month: string; // YYYY-MM
+  shipNo: string; // 호선 e.g. P179
+  blockNo: string; // BLK No. e.g. E12A
+  chibuLeader?: string; // 취부장
+  yongjeopLeader?: string; // 용접장
+  budgets: Record<EfficiencyTradeKey, number>; // 파트별 예산 시수
+  status: 'IN_PROGRESS' | 'COMPLETED';
+  completedDate?: string; // YYYY-MM-DD
+  notes?: string;
+  updatedAt: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+export type EfficiencyRecordCategory = 'NORMAL' | 'SUPPORT' | 'AS' | 'EXCLUDED' | 'ABSENT';
+
+export type EfficiencyAsType = 'GEONMYEONG_ERROR' | 'DIRECT_REQUEST' | 'OTHER';
+
+export type EfficiencyWorkerType = 'DIRECT' | 'OUTSOURCE';
+
+export interface BlockEfficiencyEntry {
+  id: string;
+  workDate: string; // YYYY-MM-DD
+  shipNo: string; // 호선
+  blockNo: string; // BLK No.
+  trade: EfficiencyTradeKey;
+  teamId: string; // EfficiencyTeamColumn.id or `${trade}_direct`
+  teamLabel: string;
+  workerName?: string;
+  workerType?: EfficiencyWorkerType; // 본공/물량 구분 (특히 사상 등)
+  isForeignWorker?: boolean; // 외국인 여부 (직종 보고 본공 포함)
+  recordCategory?: EfficiencyRecordCategory; // 정상/지원/AS/실투제외/휴무
+  asType?: EfficiencyAsType; // A/S 구분 (건명 오작 / 직영 오작 의뢰)
+  originalInstruction?: string; // 원래 작업지시내용
+  changedInstruction?: string; // 변경작업내용 (우선 적용)
+  appliedInstruction?: string; // 최종 적용된 작업내용
+  startTime?: string; // 시작시간 (e.g. '08:00')
+  endTime?: string; // 종료시간 (e.g. '17:00')
+  hours: number;
+  overtimeRequested?: boolean; // 잔업신청
+  healthStatus?: string; // 건강상태 (O/양호/이상 등)
+  signedBefore?: boolean; // 작업전 서명 여부
+  signedAfter?: boolean; // 작업후 서명 여부
+  teamHeader?: string; // 문서 상단 팀명 (e.g. 취부1)
+  note?: string;
+  confidence?: 'HIGH' | 'MEDIUM' | 'LOW';
+}
+
+export interface BlockEfficiencyDailyLog {
+  id: string;
+  month: string; // YYYY-MM (월별 효율 쿼리용)
+  workDate: string; // YYYY-MM-DD
+  title?: string;
+  sourceType: 'PHOTO_AI' | 'MANUAL' | 'PASTE';
+  teamHeader?: string; // 문서 상단 팀명 (e.g. ㈜건명기업 취부1)
+  supervisorName?: string; // 관리감독자(작업지휘자)
+  safetyManagerName?: string; // 안전보건관리책임자
+  tbmContent?: string; // TBM 주요 내용
+  photoFileName?: string;
+  photoThumbnailUrl?: string; // 압축 썸네일
+  entries: BlockEfficiencyEntry[];
+  totalHours: number; // 정상 실투입 시수 합계 (능률표 반영분)
+  supportHours?: number; // 지원작업 합계
+  asHours?: number; // A/S 합계
+  excludedHours?: number; // 크레인/정도/마킹 등 실투 제외 시간
+  absentCount?: number; // 휴무/연차 인원 수
+  entryCount: number; // 전체 행 수 (정상+지원+AS+제외+휴무)
+  rawOcrSummary?: string;
+  uploadedByUid: string;
+  uploadedByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ComputedBlockEfficiencyRow {
+  index: number;
+  key: string;
+  shipNo: string;
+  blockNo: string;
+  chibuLeader: string;
+  yongjeopLeader: string;
+  status: 'IN_PROGRESS' | 'COMPLETED';
+  completedDate?: string;
+  firstWorkDate?: string; // 블럭 최초 작업일 (작업 순서대로 정렬용)
+  notes?: string;
+  totalBudget: number;
+  totalActual: number;
+  overallEfficiency: number | null; // null이면 표시용 '-' (0 나누기 방지)
+  weightedEfficiency: number | null; // 환산 가중치 기반 전체 능률
+  teamHours: Record<string, number>; // teamId -> 실투입 합계
+  tradeBudgets: Record<EfficiencyTradeKey, number>;
+  tradeActuals: Record<EfficiencyTradeKey, number>;
+  tradeEfficiency: Record<EfficiencyTradeKey, number | null>;
+  budgetDocId?: string;
+  logCount: number;
+}
+
+export interface BlockEfficiencyTradeSummaryItem {
+  trade: EfficiencyTradeKey;
+  label: string;
+  weight: number;
+  totalBudget: number;
+  totalActual: number;
+  efficiency: number | null;
+  shareOfTotalActual: number | null;
+  teams: {
+    teamId: string;
+    label: string;
+    totalHours: number;
+    ratioInTrade: number | null; // 해당 파트 실투입 대비 비율 (%)
+    ratioInAll: number | null; // 전체 실투입 대비 비율 (%)
+  }[];
+}
+
+export interface BlockEfficiencyShipSummaryItem {
+  shipNo: string;
+  blockCount: number;
+  totalBudget: number;
+  totalActual: number;
+  efficiency: number | null;
+}
+
+export interface BlockEfficiencySupportSummaryItem {
+  key: string;
+  workDate: string;
+  teamHeader: string;
+  teamLabel: string;
+  trade: EfficiencyTradeKey;
+  shipNo: string;
+  blockNo: string;
+  taskContent: string;
+  workerCount: number;
+  workerNames: string[];
+  totalHours: number;
+  note: string;
+}
+
+export interface BlockEfficiencyTableResult {
+  month: string;
+  rows: ComputedBlockEfficiencyRow[];
+  subtotal: {
+    totalBudget: number;
+    totalActual: number;
+    overallEfficiency: number | null;
+    weightedEfficiency: number | null;
+    teamHours: Record<string, number>;
+    tradeBudgets: Record<EfficiencyTradeKey, number>;
+    tradeActuals: Record<EfficiencyTradeKey, number>;
+    tradeEfficiency: Record<EfficiencyTradeKey, number | null>;
+  };
+  partRatios: Record<string, number | null>; // teamId -> 해당 파트 합계 대비 비율 (0~1)
+  tradeSummary: BlockEfficiencyTradeSummaryItem[];
+  shipSummary: BlockEfficiencyShipSummaryItem[];
+  supportEntries: BlockEfficiencyEntry[]; // 지원작업 원본 행
+  supportSummaries: BlockEfficiencySupportSummaryItem[]; // 지원작업 일자/팀/내용별 요약
+  asEntries: BlockEfficiencyEntry[]; // A/S 작업 원본 행
+  excludedEntries: BlockEfficiencyEntry[]; // 크레인/정도/마킹 제외 행
+  absentEntries: BlockEfficiencyEntry[]; // 휴무/연차 행
+  totalSupportHours: number;
+  totalAsHours: number;
+  totalExcludedHours: number;
+  totalAbsentCount: number;
+  totalBlocks: number;
+  completedBlocks: number;
+  totalLogsCount: number;
+  totalEntriesCount: number;
+}
+
+/** 엑셀 하단 통계치 (BLOCK 대비 / 기성 대비 실투입 / M/H 참조박스) */
+export interface BlockEfficiencyFooterStats {
+  month: string;
+  // 좌측: BLOCK 대비
+  blockNonShipHours: number; // 비호선 (대표, 실장, 소장, 총무, 경리, 직장, 팀장, 반장, 안전)
+  blockPrevMonthHours: number; // 전월 실투입 (이월 블럭분)
+  // 우측: 기성 대비 실투입
+  gisungNonShipHours: number; // 비호선
+  gisungUninspectedOverride?: number; // 미검사 실투입 (미지정 시 진행중 BLOCK 합계 자동)
+  gisungDirectSasangSupportOverride?: number; // 직영 사상 지원 (미지정 시 SUPPORT 합계 자동)
+  gisungEducationEtcOverride?: number; // 교육공수 + 기타 (미지정 시 EXCLUDED 합계 자동)
+  gisungBlockAsOverride?: number; // BLOCK A/S (미지정 시 AS 합계 자동)
+  // 우측 끝 참조 박스
+  gisungMH: number; // 기성M/H
+  directSasangMH: number; // 직영사상M/H
+  safetyForeignEduMH: number; // 안전+외국인 교육
+  updatedAt?: string;
+  updatedByUid?: string;
+  updatedByName?: string;
+}
+
+

@@ -52,7 +52,8 @@ import {
   MapPin,
   Navigation,
   Layers,
-  Compass
+  Compass,
+  FileSpreadsheet
 } from 'lucide-react';
 import { useAutoAttendance } from '@/components/AutoAttendanceProvider';
 import { db } from '@/firebase';
@@ -424,6 +425,7 @@ export const Admin: React.FC = () => {
       { to: '/leave-mgmt', label: '연차/휴가 관리', icon: CalendarDays, permission: 'leave_mgmt', color: 'text-sky-400', bgColor: 'bg-sky-500/20' },
       { to: '/payslip-mgmt', label: '급여명세서 관리', icon: CircleDollarSign, permission: 'payslip_mgmt', color: 'text-cyan-400', bgColor: 'bg-cyan-500/20' },
       { to: '/work-log-mgmt', label: '작업일지 관리', icon: ClipboardList, permission: 'work_log_mgmt', color: 'text-emerald-400', bgColor: 'bg-emerald-500/20' },
+      { to: '/admin/block-efficiency', label: '능률 사진 업로드 · 엑셀', icon: FileSpreadsheet, permission: 'admin', color: 'text-indigo-400', bgColor: 'bg-indigo-500/20' },
       { to: '/qualification', label: '자격/교육이력 관리', icon: ClipboardList, permission: 'qualification_mgmt', color: 'text-teal-400', bgColor: 'bg-teal-500/20' },
       { to: '/redemption-mgmt', label: '현물 신청 관리', icon: CircleDollarSign, permission: 'redemption_mgmt', color: 'text-green-400', bgColor: 'bg-green-500/20' },
       { to: '/admin/reports', label: '통합 보고서 관리', icon: FileBarChart, permission: 'admin', color: 'text-blue-300', bgColor: 'bg-blue-500/20' },

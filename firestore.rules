@@ -577,6 +577,19 @@ service cloud.firestore {
       allow delete: if isCEO();
     }
 
+    // 완료 BLOCK 능률 분석표 (PCAdmin 전용 - 관리자/CEO만 접근)
+    match /blockEfficiencyConfigs/{configId} {
+      allow read, write: if isCEO() || isCoreAdmin();
+    }
+
+    match /blockEfficiencyBudgets/{budgetId} {
+      allow read, write: if isCEO() || isCoreAdmin();
+    }
+
+    match /blockEfficiencyDailyLogs/{logId} {
+      allow read, write: if isCEO() || isCoreAdmin();
+    }
+
     // Default deny at the end
     match /{document=**} {
       allow read, write: if false;

@@ -141,6 +141,8 @@ const PerceivedTemp = lazyWithRetry(() => import('./pages/PerceivedTemp').then(m
 const PCAdminPerceivedTemp = lazyWithRetry(() => import('./pages/PCAdminPerceivedTemp'));
 const RequestCenter = lazyWithRetry(() => import('./pages/RequestCenter').then(m => ({ default: m.RequestCenter })));
 const PCAdminFactoryDwell = lazyWithRetry(() => import('./pages/PCAdminFactoryDwell'));
+const PCAdminBlockEfficiency = lazyWithRetry(() => import('./pages/PCAdminBlockEfficiency'));
+const MobileBlockEfficiency = lazyWithRetry(() => import('./pages/MobileBlockEfficiency'));
 const FactoryDwellMonitoring = lazyWithRetry(() => import('./pages/FactoryDwellMonitoring'));
 const DesignPreview = lazyWithRetry(() => import('./pages/DesignPreview'));
 
@@ -335,6 +337,8 @@ function AppContent() {
             <Route path="/admin/pc/app-update" element={<ProtectedRoute roles={['CEO', 'DIRECTOR', 'GENERAL_MANAGER']} permission="admin"><PCAdminAppUpdate /></ProtectedRoute>} />
             <Route path="/admin/pc/highwork" element={<ProtectedRoute roles={['CEO', 'DIRECTOR', 'GENERAL_MANAGER', 'SAFETY_MANAGER']} permission="admin"><PCAdminHighWork /></ProtectedRoute>} />
             <Route path="/admin/pc/factory-dwell" element={<ProtectedRoute roles={['CEO']}><PCAdminFactoryDwell /></ProtectedRoute>} />
+            <Route path="/admin/pc/block-efficiency" element={<ProtectedRoute roles={['CEO', 'DIRECTOR', 'GENERAL_MANAGER']} permission="admin"><PCAdminBlockEfficiency /></ProtectedRoute>} />
+            <Route path="/admin/block-efficiency" element={<ProtectedRoute roles={['CEO', 'DIRECTOR', 'GENERAL_MANAGER']} permission="admin"><MobileBlockEfficiency /></ProtectedRoute>} />
             <Route path="/factory-dwell" element={<ProtectedRoute roles={['CEO']}><FactoryDwellMonitoring /></ProtectedRoute>} />
             <Route path="/admin/pc/beacons" element={<ProtectedRoute roles={['CEO', 'DIRECTOR', 'GENERAL_MANAGER', 'SAFETY_MANAGER']} permission="admin"><PCAdminBeacons /></ProtectedRoute>} />
             <Route path="/enclosed-monitoring" element={<ProtectedRoute roles={['CEO', 'DIRECTOR', 'GENERAL_MANAGER', 'SAFETY_MANAGER']}><EnclosedSpaceMonitoring /></ProtectedRoute>} />
